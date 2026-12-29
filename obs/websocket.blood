@@ -1977,6 +1977,18 @@ priv fn ws_ensure_recording_frame(mut ctx: ObsContext, dt_ms: f32) needs { std.s
     }
 }
 
+priv fn ws_finalize_recording(mut ctx: ObsContext) needs { std.sys.Fs } {
+    if ctx.recording {
+        let _ = ctx.stop_recording_output()
+    }
+    ws_flush_recording(mut ctx)
+}
+
+priv fn ws_exit(mut ctx: ObsContext, code: u64) -> u64 needs { std.sys.Fs } {
+    ws_finalize_recording(mut ctx)
+    code
+}
+
 /// Handle one accepted WebSocket connection: HTTP upgrade, Hello, then up to
 /// `max_messages` incoming protocol messages (0 = until close/EOF).
 /// While connected the context is ticked in real time (transitions, recording).
@@ -1985,7 +1997,7 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
     let buf = std.bytes.Bytes.new()
     let req_end: i64 = -1
     while buf.len() < 65536 {
-        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => return 0 }
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
         if got == 0 { return 0 }
         let view = buf.view_of()
         for i in 0..view.len() {
@@ -1997,22 +2009,22 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
         if req_end >= 0 { break }
     }
     if req_end < 0 { return 0 }
-    let request = std.text.from_utf8_slice(buf.view_of()[0..req_end.to_u64()]) catch { std.Malformed { .. } => return 0 }
+    let request = std.text.from_utf8_slice(buf.view_of()[0..req_end.to_u64()]) catch { std.Malformed { .. } => return ws_exit(mut ctx, 0) }
     let response = match ws_upgrade_response(request) {
         .Some(r) => r,
         .None => {
             let bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
-            std.sys.Net.send(fd, std.bytes.of_str(bad)) catch { std.sys.IoError { .. } => return 0 }
-            return 0
+            std.sys.Net.send(fd, std.bytes.of_str(bad)) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
+            return ws_exit(mut ctx, 0)
         },
     }
-    std.sys.Net.send(fd, std.bytes.of_str(response)) catch { std.sys.IoError { .. } => return 0 }
+    std.sys.Net.send(fd, std.bytes.of_str(response)) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
     let salt = ws_random_token(16)
     let challenge = ws_random_token(32)
     let s = ws_make_session(password, salt, challenge)
     let hello = ws_hello_json(s)
     let hello_frame = ws_encode_frame(1, std.bytes.of_str(hello), false, [0, 0, 0, 0])
-    std.sys.Net.send(fd, hello_frame) catch { std.sys.IoError { .. } => return 0 }
+    std.sys.Net.send(fd, hello_frame) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
     // Bytes remaining after the HTTP request belong to the WebSocket stream.
     let pending = Vec.new()
     let pv = buf.view_of()
@@ -2065,49 +2077,53 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
                     if frame.opcode == 8 {
                         ws_flush_recording(mut ctx)
                         let close = ws_close_frame(1000, "Normal closure")
-                        std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return processed }
-                        return processed
+                        std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                        return ws_exit(mut ctx, processed)
                     } else if frame.opcode == 9 {
                         let pong = ws_encode_frame(10, frame.payload, false, [0, 0, 0, 0])
-                        std.sys.Net.send(fd, pong) catch { std.sys.IoError { .. } => return processed }
+                        std.sys.Net.send(fd, pong) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
                         continue
                     } else if frame.opcode == 10 {
                         continue
                     } else if frame.opcode == 0 {
                         for i in 0..frame.payload.len() { frag_payload.push(frame.payload[i]) }
                         if frame.fin {
-                            let text = std.text.from_utf8(frag_payload) catch { std.Malformed { .. } => return processed }
+                            let text = std.text.from_utf8(frag_payload) catch { std.Malformed { .. } => return ws_exit(mut ctx, processed) }
                             ws_ensure_recording_frame(mut ctx, frame_ms)
                             let replies = ws_handle_message(mut ctx, mut s, text)
+                            ctx.ensure_recording_path_unique()
+                            ctx.prepare_dirty_sources()
                             ws_flush_recording(mut ctx)
                             frag_payload.clear()
                             _frag_opcode = 0
                             processed += 1
                             if s.auth_failed {
                                 let close = ws_close_frame(4009, "Authentication failed")
-                                std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return processed }
-                                return processed
+                                std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                                return ws_exit(mut ctx, processed)
                             }
                             for reply in replies {
                                 let rf = ws_encode_frame(1, std.bytes.of_str(reply), false, [0, 0, 0, 0])
-                                std.sys.Net.send(fd, rf) catch { std.sys.IoError { .. } => return processed }
+                                std.sys.Net.send(fd, rf) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
                             }
                         }
                     } else {
                         if frame.fin {
-                            let text = std.text.from_utf8(frame.payload) catch { std.Malformed { .. } => return processed }
+                            let text = std.text.from_utf8(frame.payload) catch { std.Malformed { .. } => return ws_exit(mut ctx, processed) }
                             ws_ensure_recording_frame(mut ctx, frame_ms)
                             let replies = ws_handle_message(mut ctx, mut s, text)
+                            ctx.ensure_recording_path_unique()
+                            ctx.prepare_dirty_sources()
                             ws_flush_recording(mut ctx)
                             processed += 1
                             if s.auth_failed {
                                 let close = ws_close_frame(4009, "Authentication failed")
-                                std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return processed }
-                                return processed
+                                std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                                return ws_exit(mut ctx, processed)
                             }
                             for reply in replies {
                                 let rf = ws_encode_frame(1, std.bytes.of_str(reply), false, [0, 0, 0, 0])
-                                std.sys.Net.send(fd, rf) catch { std.sys.IoError { .. } => return processed }
+                                std.sys.Net.send(fd, rf) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
                             }
                         } else {
                             _frag_opcode = frame.opcode
@@ -2140,9 +2156,9 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
             }
         }
     }
+    ws_finalize_recording(mut ctx)
     processed
 }
-
 /// Listen on `port` (0 = ephemeral) and handle up to `max_connections`
 /// connections; returns the bound port. Used by `bloodobs serve`.
 pub fn ws_serve(mut ctx: ObsContext, port: u16, password: str, max_connections: u64) -> u16 needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
@@ -2559,6 +2575,34 @@ test "websocket recording writes a file and reports its path" {
         assert rd.get_int("outputDuration") >= 33
         assert !ctx.recording
         assert ctx.flush_recording()
+        let bytes = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert bytes_contains_ascii(bytes, "ftyp") && bytes_contains_ascii(bytes, "moov")
+    }
+}
+
+test "websocket disconnect finalizes an active recording" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let ctx = ObsContext.new()
+        ctx.set_video_settings(VideoSettings { base_width: 16, base_height: 16, output_width: 16, output_height: 16, fps_num: 30, ..VideoSettings {} })
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port: 0 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 }) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => return }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port }, .None) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move server)
+        let req = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let identify = ws_encode_frame(1, std.bytes.of_str("{\"op\":1,\"d\":{\"rpcVersion\":1}}"), true, [1, 2, 3, 4])
+        let start = ws_encode_frame(1, std.bytes.of_str(ws_test_req("s1", "StartRecord", "{}")), true, [5, 6, 7, 8])
+        let all = Vec.new()
+        all.push_str(req)
+        all.push_bytes(identify)
+        all.push_bytes(start)
+        let _ = std.sys.Net.send(client, all) catch { std.sys.IoError { .. } => { assert false } }
+        let processed = ws_handle_connection(mut ctx, server, "", 2)
+        assert processed == 2
+        assert !ctx.recording && ctx.rec_output is .None && ctx.rec_pending_finalize is .None
         let bytes = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
         assert bytes_contains_ascii(bytes, "ftyp") && bytes_contains_ascii(bytes, "moov")
     }

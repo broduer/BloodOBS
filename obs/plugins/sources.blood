@@ -364,6 +364,7 @@ pub fn apply_source_settings(mut s: Source, settings: Data) {
                 s.loaded_image = .None
                 s.width = 0
                 s.height = 0
+                s.assets_dirty = true
             }
         },
         "slideshow" => {
@@ -390,6 +391,7 @@ pub fn apply_source_settings(mut s: Source, settings: Data) {
                 s.slide_files.clear()
                 s.slide_index = 0
                 s.slide_elapsed_ms = 0
+                s.assets_dirty = true
             }
             let dims = parse_size_text(custom)
             match dims {
@@ -459,6 +461,7 @@ pub fn apply_source_settings(mut s: Source, settings: Data) {
                 s.audio_pos = 0
                 s.audio_active = false
                 s.audio_playing = false
+                s.assets_dirty = true
             }
             let fps = s.settings.get_double("fps").to_f32()
             if fps > 0.0 { s.media_fps = fps }
@@ -556,6 +559,7 @@ priv fn is_image_file_name(name: str) -> bool {
 /// Load the assets referenced by the source settings (images, slideshows,
 /// media files, WAV audio). Pure settings parsing happens in apply_source_settings.
 pub fn prepare_source(mut s: Source) needs { std.sys.Fs } {
+    s.assets_dirty = false
     let kind = s.kind.clone()
     match kind {
         .Image { path, .. } => {

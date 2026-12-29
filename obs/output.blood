@@ -475,24 +475,62 @@ pub fn Recording.finish_file(mut r: Recording) -> bool needs { std.sys.Fs } {
     r.wrote_file
 }
 
-/// Start recording the context's program output to a numbered MP4 file under
-/// `recordings/` (used by the WebSocket server and hotkeys).
-pub fn ObsContext.start_recording_output(mut ctx: ObsContext) -> bool {
-    if ctx.recording { return false }
-    let n = ctx.rec_next_index
-    ctx.rec_next_index += 1
-    let name = if n < 10 {
+priv fn recording_output_name(n: u64) -> str {
+    if n < 10 {
         "recordings/bloodobs_00${n}.mp4"
     } else if n < 100 {
         "recordings/bloodobs_0${n}.mp4"
     } else {
         "recordings/bloodobs_${n}.mp4"
     }
+}
+
+/// Start recording the context's program output to a numbered MP4 file under
+/// `recordings/` (used by the WebSocket server and hotkeys).
+pub fn ObsContext.start_recording_output(mut ctx: ObsContext) -> bool {
+    if ctx.recording { return false }
+    let n = ctx.rec_next_index
+    ctx.rec_next_index += 1
+    let name = recording_output_name(n)
     let r = start_recording(ctx, .Mp4, name)
     ctx.recording_path = name
     ctx.rec_output = .Some(r)
     ctx.mark_recording(true)
     true
+}
+
+/// Pick the next unused `recordings/bloodobs_NNN.mp4` name for the active
+/// recording output so existing files are never overwritten.
+pub fn ObsContext.ensure_recording_path_unique(mut ctx: ObsContext) needs { std.sys.Fs } {
+    if !ctx.recording { return }
+    let rec = std.mem.take(mut ctx.rec_output)
+    match rec {
+        .Some(r) => {
+            if r.mp4_stream && !r.mp4_header_written && r.path.len() > 0 {
+                let taken = std.sys.Fs.exists(r.path) catch { std.sys.IoError { .. } => false }
+                if taken {
+                    let n: u64 = if ctx.rec_next_index > 1 { ctx.rec_next_index - 1 } else { 1 }
+                    let found = false
+                    while n < 100000 && !found {
+                        let cand = recording_output_name(n)
+                        let ex = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+                        if !ex {
+                            r.path = cand.clone()
+                            ctx.recording_path = cand
+                            ctx.rec_next_index = n + 1
+                            found = true
+                        } else {
+                            n += 1
+                        }
+                    }
+                } else {
+                    ctx.recording_path = r.path.clone()
+                }
+            }
+            ctx.rec_output = .Some(r)
+        },
+        .None => {},
+    }
 }
 
 /// Stop the active recording output and queue it for finalization (see
@@ -505,6 +543,7 @@ pub fn ObsContext.stop_recording_output(mut ctx: ObsContext) -> Option<(str, u64
     match rec {
         .Some(r) => {
             dur = r.duration_ms()
+            path = r.path.clone()
             ctx.rec_pending_finalize = .Some(r)
         },
         .None => { dur = ctx.recording_ms },
@@ -733,5 +772,38 @@ test "streaming mp4 recording writes samples during capture and finalizes on sto
         let done = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
         assert bytes_contains_ascii(done, "ftyp") && bytes_contains_ascii(done, "mdat") && bytes_contains_ascii(done, "moov")
         assert bytes_contains_ascii(done, "avc1") && bytes_contains_ascii(done, "sowt")
+    }
+}
+
+test "recording output path skips existing files" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("recordings") ?? ()
+        let _ = write_file_bytes("recordings/bloodobs_001.mp4", Vec.filled<u8>(4, 1))
+        let ctx = ObsContext.new()
+        ctx.set_video_settings(VideoSettings { base_width: 16, base_height: 16, output_width: 16, output_height: 16, fps_num: 30, ..VideoSettings {} })
+        assert ctx.start_recording_output()
+        assert ctx.recording_path == "recordings/bloodobs_001.mp4"
+        ctx.ensure_recording_path_unique()
+        assert ctx.recording_path == "recordings/bloodobs_002.mp4"
+        let rec = std.mem.take(mut ctx.rec_output)
+        match rec {
+            .Some(r) => {
+                let _ = r.push_context(mut ctx, 33.333)
+                ctx.rec_output = .Some(r)
+            },
+            .None => { assert false },
+        }
+        // Once the stream file exists, later checks must keep the same path.
+        ctx.ensure_recording_path_unique()
+        assert ctx.recording_path == "recordings/bloodobs_002.mp4"
+        match ctx.stop_recording_output() {
+            .Some(info) => assert info.0 == "recordings/bloodobs_002.mp4",
+            .None => { assert false },
+        }
+        assert ctx.flush_recording()
+        let orig = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert orig.len() == 4
+        let newf = std.sys.Fs.read("recordings/bloodobs_002.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert bytes_contains_ascii(newf, "ftyp") && bytes_contains_ascii(newf, "moov")
     }
 }

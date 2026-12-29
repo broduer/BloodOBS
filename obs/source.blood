@@ -116,6 +116,7 @@ pub struct Source {
     pub tone_phase: f64 = 0.0
     pub pattern_tick: u64 = 0
     pub next_filter_id: u64 = 1
+    pub assets_dirty: bool = false
 }
 
 pub fn Source.new(id: u64, name: str, source_type: str) -> Source {

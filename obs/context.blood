@@ -145,6 +145,15 @@ pub fn ObsContext.find_transition_by_name(ctx: ObsContext, name: str) -> Option<
     .None
 }
 
+/// Reload assets for sources whose path settings changed since the last load.
+pub fn ObsContext.prepare_dirty_sources(mut ctx: ObsContext) needs { std.sys.Fs } {
+    for i in 0..ctx.sources.len() {
+        if ctx.sources[i].assets_dirty {
+            prepare_source(mut ctx.sources[i])
+        }
+    }
+}
+
 /// Add a scene source + scene record; returns the scene/source id.
 pub fn ObsContext.add_scene(mut ctx: ObsContext, name: str) -> u64 {
     let id = ctx.next_source_id
@@ -835,10 +844,15 @@ test "prepare_all loads filter masks and LUTs and path changes clear stale asset
         ctx.prepare_all()
         let before = ctx.get_source(img) ?? Source.new(0, "", "")
         assert before.loaded_image is .Some(_)
+        let _ = write_file_bytes("/assets/other.png", encode_png_frame(Frame.filled(6, 4, 0, 255, 0, 255)))
         let upd = Data.new()
         upd.set_string("file", "/assets/other.png")
         assert ctx.update_source_settings(img, upd)
         let after = ctx.get_source(img) ?? Source.new(0, "", "")
-        assert after.loaded_image is .None
+        assert after.loaded_image is .None && after.assets_dirty
+        ctx.prepare_dirty_sources()
+        let reloaded = ctx.get_source(img) ?? Source.new(0, "", "")
+        assert reloaded.loaded_image is .Some(_)
+        assert reloaded.width == 6 && reloaded.height == 4 && !reloaded.assets_dirty
     }
 }

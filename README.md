@@ -5,7 +5,7 @@ OBS Studio (libobs + built-in plugins + the Studio frontend) implemented in
 OBS 33.0.1 architecture — sources, scenes, filters, transitions, the audio
 mixer, encoders, muxers, outputs, the scene collection/profile store, the
 obs-websocket v5 server and a native OBS Studio-style desktop UI — in ~18,000
-lines of Blood with 93 tests.
+lines of Blood with 95 tests.
 
 Everything below is implemented in Blood inside this repository: the software
 compositor, PNG codec, H.264 encoder, FLV/MP4/MOV/AVI/WAV/Y4M muxers, audio
@@ -24,7 +24,7 @@ built-in 5x7 bitmap font).*
 # Windows: LLVM/Clang + Blood 0.0.26 on PATH
 source ~/.capy/work/blood-env.sh
 
-blood test                                   # 93 tests
+blood test                                   # 95 tests
 blood check                                  # type/ownership/effect check
 blood lint                                   # 0 findings
 blood build bloodobs.app.main -o bloodobs.exe
@@ -122,7 +122,8 @@ window built with Blood's `ui` package:
   duration slider (50–3000 ms), a Studio Mode switch and a *Transition* button
   (also bound to `Space`).
 - **Controls** — *Start/Stop Recording* (records the program output to
-  `recordings/bloodobs_NNN.mp4` using the software renderer), *Start/Stop
+  `recordings/bloodobs_NNN.mp4` using the software renderer; existing files are
+  never overwritten), *Start/Stop
   Streaming* (output state; see limitations) and live timers.
 - **Right dock** — *Source* tab (name, kind, dimensions, position/scale/
   rotation sliders, crop, blend mode, visibility/lock switches, move up/down,
@@ -162,7 +163,9 @@ A 33 ms tick advances transitions, timers and recording.
   and stream state, scene list changes.
 - `serve` ticks the context in real time while a client is connected, so
   transitions advance and `StartRecord`/`StopRecord` capture real MP4 files
-  under `recordings/bloodobs_NNN.mp4` (returned as `outputPath`). Hotkey
+  under the next unused `recordings/bloodobs_NNN.mp4` (returned as
+  `outputPath`); recordings are finalized on stop or when the client
+  disconnects. Hotkey
   requests execute the bound OBS actions, request batches honor
   `haltOnFailure`, and `Reidentify` requires an already-authenticated session.
 
@@ -193,7 +196,7 @@ reloads assets (images, media, stinger frames, wipes).
 - Toolchain: Blood 0.0.26, LLVM/Clang 21.1.8 (see `AGENTS.md`). Dependencies in
   `package.blood`: `image`, `color`, `math`, `ui`, `ui.app` (all `.Blood`,
   pinned in `package.lock`).
-- `blood test` — 93 tests across all modules (compositor math, codecs, muxers,
+- `blood test` — 95 tests across all modules (compositor math, codecs, muxers,
   JSON, collections, WebSocket, UI state and headless layout).
 - `blood check`, `blood lint` — clean (see `blood-lint.json` for the rules
   intentionally relaxed: public API surface only exercised by tests, a few
