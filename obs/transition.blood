@@ -383,7 +383,16 @@ pub fn wipe_luma_procedural(name: str, u: f32, v: f32) -> f32 {
 
 pub fn wipe_is_builtin(name: str) -> bool {
     let n = name.lower()
-    n.ends_with(".png")
+    if n == "linear-h.png" || n == "linear-v.png" || n == "linear-topleft.png" || n == "linear-topright.png" { return true }
+    if n == "circular.png" || n == "iris.png" || n == "clock.png" || n == "spiral.png" || n == "fractal.png" { return true }
+    if n == "box-topleft.png" || n == "box-topright.png" || n == "box-botleft.png" || n == "box-botright.png" { return true }
+    if n == "barndoor-h.png" || n == "barndoor-v.png" || n == "barndoor-topleft.png" || n == "barndoor-topright.png" { return true }
+    if n == "barndoor-botleft.png" || n == "barndoor-botright.png" { return true }
+    if n == "square.png" || n == "checkerboard-small.png" || n == "checkerboard-big.png" { return true }
+    if n == "strips-h.png" || n == "strips-v.png" || n == "stripes.png" { return true }
+    if n == "zigzag-h.png" || n == "zigzag-v.png" || n == "parallel-zigzag-h.png" || n == "parallel-zigzag-v.png" { return true }
+    if n == "circle-cw.png" || n == "circle-ccw.png" { return true }
+    false
 }
 
 /// Luma value [0,1] of the wipe pattern at normalized (u, v).
@@ -868,6 +877,8 @@ test "wipe rendering with luma patterns" {
     assert oi.get_pixel(9, 5).2 == 255
     assert wipe_luma_procedural("circular.png", 0.5, 0.5) == 0.0
     assert (wipe_luma_procedural("linear-v.png", 0.0, 0.75) - 0.75).abs() < 0.001
+    assert wipe_is_builtin("linear-h.png") && wipe_is_builtin("circular.png")
+    assert !wipe_is_builtin("C:/wipes/custom.png") && !wipe_is_builtin("mywipe.png")
     assert transition_properties("wipe_transition").has("luma_image")
 }
 

@@ -443,14 +443,14 @@ pub fn cmd_record(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         ctx.advance(dt)
         i += 1
     }
-    let out = r.finish()
+    let wrote_file = r.finish_file()
     let ms = r.duration_ms()
-    let file_bytes = if out.len() > 0 {
-        out.len()
+    let file_bytes = if format == .PngSequence || format == .Null {
+        0
     } else {
         file_size(out_path)
     }
-    let wrote = r.wrote_file || format == .PngSequence || format == .Null
+    let wrote = wrote_file || format == .Null
     if wrote {
         out_line("Recorded ${format_name} ${r.width}x${r.height} @ ${fps} fps")
         out_line("  frames: ${r.frames} video, ${r.audio_frames} audio samples (${ms} ms)")
@@ -463,7 +463,7 @@ pub fn cmd_record(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
 }
 
-pub fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random } {
+pub fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
     let (ctx, _) = context_from_args(args)
     let port = opt_u32(args, "--port", 4455).to_u16()
     let password = get_opt(args, "--password") ?? ""

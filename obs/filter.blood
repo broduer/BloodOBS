@@ -358,20 +358,22 @@ pub fn apply_video_filter(frame: Frame, mut f: Filter, tick: u64, interval_ms: f
 priv fn apply_crop(frame: Frame, f: Filter) -> Frame {
     let w = frame.width.to_i32()
     let h = frame.height.to_i32()
-    let relative = f.settings.get_bool("relative")
-    let left_v = f.settings.get_int("left")
-    let top_v = f.settings.get_int("top")
-    let right_v = f.settings.get_int("right")
-    let bottom_v = f.settings.get_int("bottom")
-    let l = if relative { (w.to_f32() * left_v.to_f32() / 100.0).round().to_i32() } else { left_v.to_i32() }
-    let t = if relative { (h.to_f32() * top_v.to_f32() / 100.0).round().to_i32() } else { top_v.to_i32() }
-    let r = if relative { (w.to_f32() * right_v.to_f32() / 100.0).round().to_i32() } else { right_v.to_i32() }
-    let b = if relative { (h.to_f32() * bottom_v.to_f32() / 100.0).round().to_i32() } else { bottom_v.to_i32() }
-    let new_w = w - l - r
-    let new_h = h - t - b
-    if new_w <= 0 || new_h <= 0 {
-        return Frame.new(1, 1)
+    let relative = f.settings.get_bool_or("relative", true)
+    let l = f.settings.get_int("left").to_i32()
+    let t = f.settings.get_int("top").to_i32()
+    let new_w = 0
+    let new_h = 0
+    if relative {
+        let r = f.settings.get_int("right").to_i32()
+        let b = f.settings.get_int("bottom").to_i32()
+        new_w = w - l - r
+        new_h = h - t - b
+    } else {
+        new_w = f.settings.get_int("cx").to_i32()
+        new_h = f.settings.get_int("cy").to_i32()
     }
+    if new_w < 1 { new_w = 1 }
+    if new_h < 1 { new_h = 1 }
     let out = Frame.new(new_w.to_u32(), new_h.to_u32())
     out.timestamp = frame.timestamp
     for y in 0..new_h {
@@ -1134,14 +1136,27 @@ test "crop and color correction" {
         let d = Data.new()
         d.set_bool("relative", false)
         d.set_int("left", 2)
-        d.set_int("right", 3)
         d.set_int("top", 1)
-        d.set_int("bottom", 1)
+        d.set_int("cx", 5)
+        d.set_int("cy", 6)
         d
     })
     let out = apply_video_filter(f, mut crop, 0, 16.0)
     assert out.width == 5 && out.height == 6
     assert out.get_pixel(0, 0) == (100, 100, 100, 255)
+
+    // Relative mode crops pixels from each edge (OBS crop/pad filter).
+    let rel = make_filter(4, "crop-rel", "crop_filter", {
+        let d = Data.new()
+        d.set_bool("relative", true)
+        d.set_int("left", 2)
+        d.set_int("right", 3)
+        d.set_int("top", 1)
+        d.set_int("bottom", 1)
+        d
+    })
+    let rout = apply_video_filter(f, mut rel, 0, 16.0)
+    assert rout.width == 5 && rout.height == 6
 
     let bright = make_filter(2, "color", "color_filter_v2", {
         let d = Data.new()

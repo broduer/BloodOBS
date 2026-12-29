@@ -4,8 +4,8 @@ OBS Studio (libobs + built-in plugins + the Studio frontend) implemented in
 [Blood](https://github.com/anomalyco/blood). It is a from-scratch port of the
 OBS 33.0.1 architecture — sources, scenes, filters, transitions, the audio
 mixer, encoders, muxers, outputs, the scene collection/profile store, the
-obs-websocket v5 server and a native OBS Studio-style desktop UI — in ~17,000
-lines of Blood with 81 tests.
+obs-websocket v5 server and a native OBS Studio-style desktop UI — in ~18,000
+lines of Blood with 93 tests.
 
 Everything below is implemented in Blood inside this repository: the software
 compositor, PNG codec, H.264 encoder, FLV/MP4/MOV/AVI/WAV/Y4M muxers, audio
@@ -24,7 +24,7 @@ built-in 5x7 bitmap font).*
 # Windows: LLVM/Clang + Blood 0.0.26 on PATH
 source ~/.capy/work/blood-env.sh
 
-blood test                                   # 81 tests
+blood test                                   # 93 tests
 blood check                                  # type/ownership/effect check
 blood lint                                   # 0 findings
 blood build bloodobs.app.main -o bloodobs.exe
@@ -160,6 +160,11 @@ A 33 ms tick advances transitions, timers and recording.
   scene item enable/lock/created/removed/selected/deselected/reindexed, input
   mute/volume/created, filter enable, transition start/end, studio mode, record
   and stream state, scene list changes.
+- `serve` ticks the context in real time while a client is connected, so
+  transitions advance and `StartRecord`/`StopRecord` capture real MP4 files
+  under `recordings/bloodobs_NNN.mp4` (returned as `outputPath`). Hotkey
+  requests execute the bound OBS actions, request batches honor
+  `haltOnFailure`, and `Reidentify` requires an already-authenticated session.
 
 An end-to-end check with a real WebSocket client against `bloodobs.exe serve`
 covers authentication, requests, events, screenshots and filters.
@@ -188,7 +193,7 @@ reloads assets (images, media, stinger frames, wipes).
 - Toolchain: Blood 0.0.26, LLVM/Clang 21.1.8 (see `AGENTS.md`). Dependencies in
   `package.blood`: `image`, `color`, `math`, `ui`, `ui.app` (all `.Blood`,
   pinned in `package.lock`).
-- `blood test` — 81 tests across all modules (compositor math, codecs, muxers,
+- `blood test` — 93 tests across all modules (compositor math, codecs, muxers,
   JSON, collections, WebSocket, UI state and headless layout).
 - `blood check`, `blood lint` — clean (see `blood-lint.json` for the rules
   intentionally relaxed: public API surface only exercised by tests, a few
@@ -205,7 +210,9 @@ software reimplementation, not a binary-compatible plugin host:
 - **H.264 encoder** — Baseline profile using only `I_PCM` macroblocks: valid,
   decodable H.264 with tiny CPU cost but very large bitrate. No CABAC, motion
   estimation or other profiles. No AAC encoder: MP4/MOV/AVI carry PCM audio,
-  FLV is video-only.
+  FLV is video-only. MP4/MOV recordings stream each encoded sample to disk as
+  it is captured and append the `moov` index on stop, so memory stays flat
+  during recording (other containers still buffer in memory).
 - **Capture** — Display/Window/Game capture render labelled placeholder frames
   (no OS screen/window capture APIs). Media sources decode WAV audio, image
   sequences and single images (no FFmpeg demuxing/decoding of arbitrary video

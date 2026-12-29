@@ -325,8 +325,18 @@ pub fn text_source_dims(text: str, font_size: u32, outline: bool, outline_size: 
     (w, h)
 }
 
+priv fn str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
 /// Merge `settings` under the type defaults and rebuild the typed `SourceKind`.
 pub fn apply_source_settings(mut s: Source, settings: Data) {
+    let old_kind = s.kind.clone()
+    let old_settings = s.settings.clone()
     let merged = source_defaults(s.source_type).with(settings)
     s.settings = merged
     let st = s.source_type.clone()
@@ -341,22 +351,45 @@ pub fn apply_source_settings(mut s: Source, settings: Data) {
         },
         "image_source" => {
             let path = s.settings.get_string("file")
+            let old_path = match old_kind {
+                .Image { path, .. } => path.clone(),
+                _ => "",
+            }
             s.kind = .Image {
                 path: path.clone(),
                 unload: s.settings.get_bool("unload"),
                 linear_alpha: s.settings.get_bool("linear_alpha"),
+            }
+            if old_path != path {
+                s.loaded_image = .None
+                s.width = 0
+                s.height = 0
             }
         },
         "slideshow" => {
             let interval = s.settings.get_int("slide_time")
             let crossfade = s.settings.get_string("transition") == "fade"
             let custom = s.settings.get_string("use_custom_size")
+            let old_dir = old_settings.get_string("dir")
+            let new_dir = s.settings.get_string("dir")
+            let old_files = old_settings.get_string_array("files")
+            let new_files = s.settings.get_string_array("files")
+            let was_slideshow = match old_kind {
+                .Slideshow { .. } => true,
+                _ => false,
+            }
             s.kind = .Slideshow {
                 dir: "",
                 interval_ms: if interval < 1 { 8000 } else { interval.to_u64() },
                 loop_play: s.settings.get_bool("loop"),
                 crossfade,
                 random: s.settings.get_bool("randomize"),
+            }
+            if !was_slideshow || old_dir != new_dir || !str_vec_eq(old_files, new_files) {
+                s.loaded_frames.clear()
+                s.slide_files.clear()
+                s.slide_index = 0
+                s.slide_elapsed_ms = 0
             }
             let dims = parse_size_text(custom)
             match dims {
@@ -403,11 +436,29 @@ pub fn apply_source_settings(mut s: Source, settings: Data) {
             let path = s.settings.get_string("local_file")
             let speed_pct = s.settings.get_int("speed_percent")
             let speed: f32 = if speed_pct <= 0 { 1.0 } else { (speed_pct.to_f32() / 100.0) }
+            let old_path = match old_kind {
+                .Media { path, .. } => path.clone(),
+                _ => "",
+            }
+            let was_media = match old_kind {
+                .Media { .. } => true,
+                _ => false,
+            }
             s.kind = .Media {
                 path: path.clone(),
                 loop_play: s.settings.get_bool("looping"),
                 speed,
                 restart_on_activate: s.settings.get_bool("restart_on_activate"),
+            }
+            if !was_media || old_path != path {
+                s.loaded_image = .None
+                s.loaded_frames.clear()
+                s.loaded_audio = .None
+                s.media_index = 0
+                s.media_elapsed_ms = 0.0
+                s.audio_pos = 0
+                s.audio_active = false
+                s.audio_playing = false
             }
             let fps = s.settings.get_double("fps").to_f32()
             if fps > 0.0 { s.media_fps = fps }

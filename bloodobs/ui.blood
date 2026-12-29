@@ -73,6 +73,7 @@ pub struct StudioState {
     pub preview: Vec<PreviewShape> = Vec.new()
     pub status: str = ""
     pub rec: Option<obs.Recording> = .None
+    pub rec_accum_ms: f32 = 0.0
     pub initialized: bool = false
 }
 
@@ -234,21 +235,11 @@ pub fn StudioState.rebuild_preview(mut st: StudioState) {
     }
 }
 
-priv fn find_item_scene(ctx: obs.ObsContext, item_id: u64) -> Option<u64> {
-    for sc in ctx.scenes {
-        if sc.item_index(item_id) is .Some(_) { return .Some(sc.id) }
+priv fn find_item_in(ctx: obs.ObsContext, scene_id: u64, item_id: u64) -> Option<obs.SceneItem> {
+    match ctx.get_scene(scene_id) {
+        .Some(sc) => sc.find_item(item_id),
+        .None => .None,
     }
-    .None
-}
-
-priv fn find_item(ctx: obs.ObsContext, item_id: u64) -> Option<(u64, obs.SceneItem)> {
-    for sc in ctx.scenes {
-        match sc.find_item(item_id) {
-            .Some(it) => return .Some((sc.id, it)),
-            .None => {},
-        }
-    }
-    .None
 }
 
 priv fn unique_source_name(ctx: obs.ObsContext, base: str) -> str {
@@ -306,6 +297,11 @@ priv fn round2f(x: f32) -> str {
     "${v}"
 }
 
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
 priv fn next_recording_path() -> str needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all("recordings") catch { std.sys.IoError { .. } => return "bloodobs.mp4" }
     let n: u64 = 1
@@ -338,10 +334,10 @@ pub fn on_studio(mut s: StudioState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
         },
         Msg.SelectItem(iid) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    s.selected_scene = found.0
-                    let it = found.1
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    s.selected_scene = scene_id
                     s.selected_item = it.id
                     s.selected_source = it.source_id
                     s.status = "Selected scene item"
@@ -350,44 +346,49 @@ pub fn on_studio(mut s: StudioState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
         },
         Msg.ToggleItemVisible(iid) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let _ = s.ctx.set_item_visible(found.0, iid, !found.1.visible)
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let _ = s.ctx.set_item_visible(scene_id, iid, !it.visible)
                     s.rebuild_preview()
                 },
                 .None => {},
             }
         },
         Msg.ToggleItemLocked(iid) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let _ = s.ctx.set_item_locked(found.0, iid, !found.1.locked)
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let _ = s.ctx.set_item_locked(scene_id, iid, !it.locked)
                 },
                 .None => {},
             }
         },
         Msg.MoveItemUp(iid) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let _ = s.ctx.move_item(found.0, iid, .Up)
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(_it) => {
+                    let _ = s.ctx.move_item(scene_id, iid, .Up)
                     s.rebuild_preview()
                 },
                 .None => {},
             }
         },
         Msg.MoveItemDown(iid) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let _ = s.ctx.move_item(found.0, iid, .Down)
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(_it) => {
+                    let _ = s.ctx.move_item(scene_id, iid, .Down)
                     s.rebuild_preview()
                 },
                 .None => {},
             }
         },
         Msg.RemoveItem(iid) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let _ = s.ctx.remove_scene_item(found.0, iid)
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(_it) => {
+                    let _ = s.ctx.remove_scene_item(scene_id, iid)
                     if s.selected_item == iid {
                         s.selected_item = 0
                         s.selected_source = 0
@@ -538,13 +539,14 @@ pub fn on_studio(mut s: StudioState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             if s.ctx.recording {
                 let rec = std.mem.take(mut s.rec)
                 let path = s.ctx.recording_path.clone()
+                s.rec_accum_ms = 0.0
                 match rec {
                     .Some(r) => {
-                        let out = r.finish()
-                        let wrote = r.wrote_file
+                        let wrote = r.finish_file()
                         s.ctx.mark_recording(false)
                         if wrote {
-                            s.status = "Saved recording: ${path} (${out.len()} bytes)".clone()
+                            let bytes = file_size(path)
+                            s.status = "Saved recording: ${path} (${bytes} bytes)"
                         } else {
                             s.status = "Recording stopped"
                         }
@@ -560,6 +562,7 @@ pub fn on_studio(mut s: StudioState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
                 s.ctx.recording_path = path.clone()
                 s.ctx.mark_recording(true)
                 s.rec = .Some(r)
+                s.rec_accum_ms = 0.0
                 s.status = "Recording to ${path}".clone()
             }
         },
@@ -645,46 +648,50 @@ pub fn on_studio(mut s: StudioState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
         },
         Msg.SetItemX(iid, v10) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let t = found.1.transform
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
                     t.pos.x = v10.to_f32() / 10.0
-                    let _ = s.ctx.set_item_transform(found.0, iid, t)
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
                     s.rebuild_preview()
                 },
                 .None => {},
             }
         },
         Msg.SetItemY(iid, v10) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let t = found.1.transform
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
                     t.pos.y = v10.to_f32() / 10.0
-                    let _ = s.ctx.set_item_transform(found.0, iid, t)
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
                     s.rebuild_preview()
                 },
                 .None => {},
             }
         },
         Msg.SetItemScale(iid, pct) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let t = found.1.transform
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
                     let f = pct.to_f32() / 100.0
                     t.scale.x = f
                     t.scale.y = f
-                    let _ = s.ctx.set_item_transform(found.0, iid, t)
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
                     s.rebuild_preview()
                 },
                 .None => {},
             }
         },
         Msg.SetItemRotation(iid, deg) => {
-            match find_item(s.ctx, iid) {
-                .Some(found) => {
-                    let t = found.1.transform
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
                     t.rot = deg.to_f32()
-                    let _ = s.ctx.set_item_transform(found.0, iid, t)
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
                     s.rebuild_preview()
                 },
                 .None => {},
@@ -702,26 +709,54 @@ pub fn on_studio(mut s: StudioState, move msg: Msg, mut cmds: ui.Cmds<Msg>) need
             }
         },
         Msg.ResetDemo => {
-            s.ctx = bloodobs.make_demo_context()
+            let rec = std.mem.take(mut s.rec)
+            let saved_path = s.ctx.recording_path.clone()
+            let saved = false
+            match rec {
+                .Some(r) => {
+                    saved = r.finish_file()
+                    if s.ctx.recording { s.ctx.mark_recording(false) }
+                },
+                .None => {
+                    if s.ctx.recording { s.ctx.mark_recording(false) }
+                },
+            }
             s.rec = .None
+            s.rec_accum_ms = 0.0
+            s.ctx = bloodobs.make_demo_context()
             s.selected_scene = s.ctx.program_scene_id
             s.selected_item = 0
             s.selected_source = 0
-            s.status = "Demo collection reloaded"
+            if saved {
+                s.status = "Saved recording: ${saved_path}; demo collection reloaded"
+            } else {
+                s.status = "Demo collection reloaded"
+            }
             s.rebuild_preview()
         },
         Msg.Tick => {
+            let ui_dt = 1000.0 / 30.0
             if s.ctx.recording {
+                let fps_num = if s.ctx.video.fps_num > 0 { s.ctx.video.fps_num } else { 30 }
+                let fps_den = if s.ctx.video.fps_den > 0 { s.ctx.video.fps_den } else { 1 }
+                let frame_ms = 1000.0 * fps_den.to_f32() / fps_num.to_f32()
+                if frame_ms < 1.0 { frame_ms = 1.0 }
+                s.rec_accum_ms += ui_dt
                 let rec = std.mem.take(mut s.rec)
                 match rec {
                     .Some(r) => {
-                        let _ = r.push_context(mut s.ctx, 33.0)
+                        let pushed: u64 = 0
+                        while s.rec_accum_ms >= frame_ms && pushed < 8 {
+                            s.rec_accum_ms -= frame_ms
+                            let _ = r.push_context(mut s.ctx, frame_ms)
+                            pushed += 1
+                        }
                         s.rec = .Some(r)
                     },
                     .None => {},
                 }
             }
-            s.ctx.advance(33.0)
+            s.ctx.advance(ui_dt)
             if s.ctx.transition_active { s.rebuild_preview() }
         },
         Msg.Noop => {},
@@ -1324,6 +1359,60 @@ test "studio state messages edit scenes, sources, filters and audio" {
         // Reset reloads the demo collection.
         on_studio(mut s, Msg.ResetDemo, mut cmds)
         assert s.ctx.program_scene_id != 0 && !s.ctx.studio_mode
+    }
+}
+
+test "studio item actions target the dock scene when item ids overlap" {
+    provide { std.sys.MemFs() } {
+        let s = StudioState.new()
+        let cmds = ui.Cmds.new<Msg>()
+        let main_id = s.ctx.program_scene_id
+        let intro = s.ctx.find_scene_by_name("Intro") ?? 0
+        assert intro != 0
+        let main_sc0 = s.ctx.get_scene(main_id) ?? obs.Scene.new(0, "")
+        let intro_sc0 = s.ctx.get_scene(intro) ?? obs.Scene.new(0, "")
+        assert main_sc0.items.len() > 0 && intro_sc0.items.len() > 0
+        let iid = intro_sc0.items[0].id
+        assert main_sc0.items[0].id == iid
+        on_studio(mut s, Msg.ToggleStudioMode, mut cmds)
+        on_studio(mut s, Msg.SelectScene(intro), mut cmds)
+        let before_main = main_sc0.items[0].visible
+        let before_intro = intro_sc0.items[0].visible
+        on_studio(mut s, Msg.ToggleItemVisible(iid), mut cmds)
+        let main_sc1 = s.ctx.get_scene(main_id) ?? obs.Scene.new(0, "")
+        let intro_sc1 = s.ctx.get_scene(intro) ?? obs.Scene.new(0, "")
+        assert main_sc1.items[0].visible == before_main
+        assert intro_sc1.items[0].visible != before_intro
+    }
+}
+
+test "studio reset demo finalizes an active recording" {
+    provide { std.sys.MemFs() } {
+        let s = StudioState.new()
+        let cmds = ui.Cmds.new<Msg>()
+        let v = s.ctx.video.clone()
+        v.base_width = 64
+        v.base_height = 36
+        v.output_width = 64
+        v.output_height = 36
+        v.fps_num = 30
+        s.ctx.set_video_settings(v)
+        on_studio(mut s, Msg.ToggleRecording, mut cmds)
+        assert s.ctx.recording && s.rec is .Some(_)
+        on_studio(mut s, Msg.Tick, mut cmds)
+        match s.rec {
+            .Some(r) => {
+                assert r.frames == 1 && r.audio_frames == 1600
+                let v_ms = r.frames * r.fps_den.to_u64() * 1000 / r.fps_num.to_u64()
+                let a_ms = r.audio_frames * 1000 / r.sample_rate.to_u64()
+                assert v_ms == a_ms
+            },
+            .None => { assert false },
+        }
+        on_studio(mut s, Msg.ResetDemo, mut cmds)
+        assert !s.ctx.recording && s.rec is .None
+        let exists = std.sys.Fs.exists("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => false }
+        assert exists
     }
 }
 

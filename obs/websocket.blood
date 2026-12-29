@@ -263,7 +263,12 @@ pub fn ws_handle_message(mut ctx: ObsContext, mut s: WsSession, text: str) -> Ve
     let op = msg.get_int("op")
     let d = msg.get_obj("d")
     if op == WS_OP_IDENTIFY.to_i64() || op == WS_OP_REIDENTIFY.to_i64() {
-        if op == WS_OP_IDENTIFY.to_i64() && s.password.len() > 0 {
+        if op == WS_OP_REIDENTIFY.to_i64() {
+            if !s.identified {
+                s.auth_failed = true
+                return out
+            }
+        } else if s.password.len() > 0 {
             let expected = ws_auth_string(s.password, s.salt, s.challenge)
             let given = d.get_string("authentication")
             if given != expected {
@@ -300,8 +305,11 @@ pub fn ws_handle_message(mut ctx: ObsContext, mut s: WsSession, text: str) -> Ve
         }
         let batch_id = d.get_string("requestId")
         let reqs = d.get_array("requests")
+        let halt = d.get_bool("haltOnFailure")
+        let halted = false
         let results: Vec<DataValue> = Vec.new()
         for item in reqs {
+            if halted { break }
             match item {
                 .Object(req) => {
                     let rtype = req.get_string("requestType")
@@ -314,6 +322,7 @@ pub fn ws_handle_message(mut ctx: ObsContext, mut s: WsSession, text: str) -> Ve
                     rd.set_obj("requestStatus", ws_status_data(r.ok, r.code, r.comment))
                     if r.ok && r.data.len() > 0 { rd.set_obj("responseData", r.data.clone()) }
                     results.push(.Object(rd))
+                    if !r.ok && halt { halted = true }
                 },
                 _ => {},
             }
@@ -333,7 +342,7 @@ pub fn ws_handle_message(mut ctx: ObsContext, mut s: WsSession, text: str) -> Ve
 }
 
 priv fn ws_handle_request(mut ctx: ObsContext, mut s: WsSession, request_type: str, request_data: Data) -> WsResult {
-    let before = ctx.signals.log.len()
+    let before = ctx.signals.emitted
     let r = if request_type == "BroadcastCustomEvent" {
         let evd = request_data.get_obj("eventData")
         let ev = Data.new()
@@ -345,21 +354,19 @@ priv fn ws_handle_request(mut ctx: ObsContext, mut s: WsSession, request_type: s
     } else {
         ws_dispatch_request(mut ctx, request_type, request_data)
     }
-    let n = ctx.signals.log.len()
-    let i = before
-    while i < n {
-        if i < ctx.signals.log.len() {
-            let ev = ctx.signals.log[i].clone()
-            match ws_signal_to_event(ctx, ev) {
-                .Some(e) => {
-                    if (s.event_subscriptions & e.1) != 0 {
-                        s.events.push(ws_event_json(e.0, e.1, e.2))
-                    }
-                },
-                .None => {},
-            }
+    let count = ctx.signals.emitted - before
+    let logn = ctx.signals.log.len()
+    let start = if count >= logn { 0 } else { logn - count }
+    for i in start..logn {
+        let ev = ctx.signals.log[i].clone()
+        match ws_signal_to_event(ctx, ev) {
+            .Some(e) => {
+                if (s.event_subscriptions & e.1) != 0 {
+                    s.events.push(ws_event_json(e.0, e.1, e.2))
+                }
+            },
+            .None => {},
         }
-        i += 1
     }
     r
 }
@@ -816,6 +823,44 @@ priv fn source_in_scene(ctx: ObsContext, scene_id: u64, source_id: u64, depth: u
     }
 }
 
+priv fn ws_set_source_items_visible(mut ctx: ObsContext, source_id: u64, visible: bool) {
+    let targets: Vec<(u64, u64)> = Vec.new()
+    for sc in ctx.scenes {
+        for it in sc.items {
+            if it.source_id == source_id { targets.push((sc.id, it.id)) }
+        }
+    }
+    for t in targets {
+        let _ = ctx.set_item_visible(t.0, t.1, visible)
+    }
+}
+
+priv fn ws_execute_hotkey(mut ctx: ObsContext, name: str, target_id: u64) {
+    if name == HK_START_STREAMING {
+        if !ctx.streaming { ctx.mark_streaming(true) }
+    } else if name == HK_STOP_STREAMING {
+        if ctx.streaming { ctx.mark_streaming(false) }
+    } else if name == HK_START_RECORDING {
+        if !ctx.recording { let _ = ctx.start_recording_output() }
+    } else if name == HK_STOP_RECORDING {
+        if ctx.recording { let _ = ctx.stop_recording_output() }
+    } else if name == HK_TOGGLE_STUDIO_MODE {
+        ctx.set_studio_mode(!ctx.studio_mode)
+    } else if name == HK_STUDIO_TRANSITION {
+        if ctx.studio_mode { let _ = ctx.trigger_studio_transition() }
+    } else if name == HK_MUTE {
+        let _ = ctx.set_source_mute(target_id, true)
+    } else if name == HK_UNMUTE {
+        let _ = ctx.set_source_mute(target_id, false)
+    } else if name == HK_PUSH_TO_MUTE || name == HK_PUSH_TO_TALK {
+        let _ = ctx.set_source_mute(target_id, true)
+    } else if name == HK_SHOW_SCENE_ITEM {
+        ws_set_source_items_visible(mut ctx, target_id, true)
+    } else if name == HK_HIDE_SCENE_ITEM {
+        ws_set_source_items_visible(mut ctx, target_id, false)
+    }
+}
+
 /// Handle one OBS WebSocket v5 request against the context.
 pub fn ws_dispatch_request(mut ctx: ObsContext, request_type: str, request_data: Data) -> WsResult {
     let d = request_data
@@ -860,6 +905,11 @@ pub fn ws_dispatch_request(mut ctx: ObsContext, request_type: str, request_data:
             match ctx.hotkeys.find_by_name(name, 0) {
                 .Some(id) => {
                     let _ = ctx.hotkeys.trigger(id);
+                    let target = match ctx.hotkeys.find_index(id) {
+                        .Some(i) => ctx.hotkeys.bindings[i].target_id,
+                        .None => 0,
+                    }
+                    ws_execute_hotkey(mut ctx, name, target)
                     ctx.signals.emit_string(SIGNAL_HOTKEY_TRIGGERED, 0, "hotkey", name)
                     ws_ok(Data.new())
                 },
@@ -880,6 +930,8 @@ pub fn ws_dispatch_request(mut ctx: ObsContext, request_type: str, request_data:
                 match ctx.hotkeys.find_index(id) {
                     .Some(i) => {
                         let hname = ctx.hotkeys.bindings[i].name.clone()
+                        let target = ctx.hotkeys.bindings[i].target_id
+                        ws_execute_hotkey(mut ctx, hname, target)
                         ctx.signals.emit_string(SIGNAL_HOTKEY_TRIGGERED, 0, "hotkey", hname)
                     },
                     .None => {},
@@ -954,12 +1006,38 @@ pub fn ws_dispatch_request(mut ctx: ObsContext, request_type: str, request_data:
             match req_scene(ctx, d) {
                 .Some(sid) => {
                     if ctx.scenes.len() <= 1 { return ws_fail(600, "Cannot remove the last scene") }
-                    if ctx.program_scene_id == sid {
+                    let other: u64 = 0
+                    for sc in ctx.scenes {
+                        if sc.id != sid && !sc.is_group { other = sc.id; break }
+                    }
+                    if other == 0 {
                         for sc in ctx.scenes {
-                            if sc.id != sid { let _ = ctx.set_program_scene(sc.id); break }
+                            if sc.id != sid { other = sc.id; break }
                         }
                     }
+                    if other == 0 { return ws_fail(600, "Cannot remove the last scene") }
+                    let prog_changed = ctx.program_scene_id == sid
+                    let prev_changed = ctx.preview_scene_id == sid
+                    if ctx.transition_active && (ctx.transition_from_scene_id == sid || ctx.pending_program_scene_id == sid) {
+                        ctx.transition_active = false
+                        ctx.transition_mix = 1.0
+                        ctx.pending_program_scene_id = 0
+                        let tid = ctx.active_transition_id
+                        ctx.signals.emit_simple(SIGNAL_TRANSITION_STOP, tid)
+                    }
+                    if prog_changed {
+                        ctx.program_scene_id = other
+                        if !ctx.studio_mode { ctx.preview_scene_id = other }
+                    }
+                    if ctx.preview_scene_id == sid { ctx.preview_scene_id = other }
+                    if ctx.transition_from_scene_id == sid { ctx.transition_from_scene_id = other }
                     let _ = ctx.remove_source(sid);
+                    if prog_changed {
+                        ctx.signals.emit_int(SIGNAL_PROGRAM_SCENE_CHANGED, other, "scene_id", other.to_i64())
+                    }
+                    if prev_changed {
+                        ctx.signals.emit_int(SIGNAL_PREVIEW_SCENE_CHANGED, other, "scene_id", other.to_i64())
+                    }
                     ws_ok(Data.new())
                 },
                 .None => ws_fail(600, "Scene not found"),
@@ -1665,26 +1743,32 @@ pub fn ws_dispatch_request(mut ctx: ObsContext, request_type: str, request_data:
             r.set_bool("outputPaused", false)
             r.set_string("outputTimecode", format_timecode(ctx.recording_ms))
             r.set_int("outputDuration", ctx.recording_ms.to_i64())
-            r.set_int("outputBytes", 0)
+            r.set_int("outputBytes", ctx.recording_bytes().to_i64())
             ws_ok(r)
         },
         "StartRecord" => {
             if ctx.recording { return ws_fail(500, "Recording already active") }
-            ctx.mark_recording(true);
-            ws_ok(Data.new())
+            if ctx.start_recording_output() { ws_ok(Data.new()) } else { ws_fail(500, "Recording already active") }
         },
         "StopRecord" => {
             if !ctx.recording { return ws_fail(500, "Recording not active") }
-            let ms = ctx.recording_ms
-            ctx.mark_recording(false);
-            let r = Data.new()
-            r.set_string("outputPath", ctx.recording_path)
-            r.set_int("outputDuration", ms.to_i64())
-            ws_ok(r)
+            match ctx.stop_recording_output() {
+                .Some(info) => {
+                    let r = Data.new()
+                    r.set_string("outputPath", info.0)
+                    r.set_int("outputDuration", info.1.to_i64())
+                    ws_ok(r)
+                },
+                .None => ws_fail(500, "Recording not active"),
+            }
         },
         "ToggleRecord" => {
             let cur = ctx.recording
-            ctx.mark_recording(!cur);
+            if cur {
+                let _ = ctx.stop_recording_output()
+            } else {
+                let _ = ctx.start_recording_output()
+            }
             let r = Data.new()
             r.set_bool("outputActive", !cur)
             ws_ok(r)
@@ -1860,10 +1944,44 @@ priv fn ws_random_token(n: u64) -> str needs { std.sys.Random } {
     std.enc.base64_str(b, .StandardNoPad)
 }
 
+priv fn ws_frame_ms(ctx: ObsContext) -> f32 {
+    let num = if ctx.video.fps_num > 0 { ctx.video.fps_num } else { 30 }
+    let den = if ctx.video.fps_den > 0 { ctx.video.fps_den } else { 1 }
+    let ms = 1000.0 * den.to_f32() / num.to_f32()
+    if ms < 1.0 { 1.0 } else { ms }
+}
+
+priv fn ws_tick(mut ctx: ObsContext, dt_ms: f32) needs { std.sys.Fs } {
+    if ctx.recording {
+        let rec = std.mem.take(mut ctx.rec_output)
+        match rec {
+            .Some(r) => {
+                let _ = r.push_context(mut ctx, dt_ms)
+                ctx.rec_output = .Some(r)
+            },
+            .None => {},
+        }
+    }
+    ctx.advance(dt_ms)
+}
+
+priv fn ws_flush_recording(mut ctx: ObsContext) needs { std.sys.Fs } {
+    if ctx.rec_pending_finalize is .Some(_) {
+        let _ = ctx.flush_recording()
+    }
+}
+
+priv fn ws_ensure_recording_frame(mut ctx: ObsContext, dt_ms: f32) needs { std.sys.Fs } {
+    if ctx.recording && ctx.recording_frames() == 0 {
+        ws_tick(mut ctx, dt_ms)
+    }
+}
+
 /// Handle one accepted WebSocket connection: HTTP upgrade, Hello, then up to
 /// `max_messages` incoming protocol messages (0 = until close/EOF).
+/// While connected the context is ticked in real time (transitions, recording).
 /// Returns the number of messages processed.
-pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, max_messages: u64) -> u64 needs { std.sys.Net, std.sys.Random } {
+pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, max_messages: u64) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     let buf = std.bytes.Bytes.new()
     let req_end: i64 = -1
     while buf.len() < 65536 {
@@ -1902,7 +2020,39 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
     let processed: u64 = 0
     let _frag_opcode: u8 = 0
     let frag_payload = Vec.new()
+    let frame_ms = ws_frame_ms(ctx)
+    let nonblocking = true
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => { nonblocking = false },
+    }
+    let last_ns = std.sys.Clock.now()
+    let acc_ms: f32 = 0.0
     while max_messages == 0 || processed < max_messages {
+        let got_bytes = false
+        let more = std.bytes.Bytes.new()
+        if nonblocking {
+            let would_block = false
+            let closed = false
+            let n = std.sys.Net.recv_upto(fd, mut more, 8192) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .WouldBlock { would_block = true } else { closed = true }
+                    0u64
+                },
+            }
+            if closed { break }
+            if !would_block {
+                if n == 0 { break }
+                let mv = more.view_of()
+                for i in 0..mv.len() { pending.push(mv[i]) }
+                got_bytes = true
+            }
+        } else {
+            let n = std.sys.Net.recv_upto(fd, mut more, 8192) catch { std.sys.IoError { .. } => break }
+            if n == 0 { break }
+            let mv = more.view_of()
+            for i in 0..mv.len() { pending.push(mv[i]) }
+            got_bytes = true
+        }
         let data = std.mem.take(mut pending)
         while true {
             match ws_decode_frame(data) {
@@ -1913,6 +2063,7 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
                     for i in used..data.len() { rest.push(data[i]) }
                     data = rest
                     if frame.opcode == 8 {
+                        ws_flush_recording(mut ctx)
                         let close = ws_close_frame(1000, "Normal closure")
                         std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return processed }
                         return processed
@@ -1926,7 +2077,9 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
                         for i in 0..frame.payload.len() { frag_payload.push(frame.payload[i]) }
                         if frame.fin {
                             let text = std.text.from_utf8(frag_payload) catch { std.Malformed { .. } => return processed }
+                            ws_ensure_recording_frame(mut ctx, frame_ms)
                             let replies = ws_handle_message(mut ctx, mut s, text)
+                            ws_flush_recording(mut ctx)
                             frag_payload.clear()
                             _frag_opcode = 0
                             processed += 1
@@ -1943,7 +2096,9 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
                     } else {
                         if frame.fin {
                             let text = std.text.from_utf8(frame.payload) catch { std.Malformed { .. } => return processed }
+                            ws_ensure_recording_frame(mut ctx, frame_ms)
                             let replies = ws_handle_message(mut ctx, mut s, text)
+                            ws_flush_recording(mut ctx)
                             processed += 1
                             if s.auth_failed {
                                 let close = ws_close_frame(4009, "Authentication failed")
@@ -1965,19 +2120,32 @@ pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, m
         }
         pending = data
         if max_messages != 0 && processed >= max_messages { break }
-        // Need more bytes from the socket.
-        let more = std.bytes.Bytes.new()
-        let got = std.sys.Net.recv_upto(fd, mut more, 8192) catch { std.sys.IoError { .. } => break }
-        if got == 0 { break }
-        let mv = more.view_of()
-        for i in 0..mv.len() { pending.push(mv[i]) }
+        let now = std.sys.Clock.now()
+        let elapsed_ns = now - last_ns
+        last_ns = now
+        acc_ms += (elapsed_ns.to_f64() / 1000000.0).to_f32()
+        if acc_ms >= frame_ms {
+            acc_ms = 0.0
+            ws_tick(mut ctx, frame_ms)
+            ws_flush_recording(mut ctx)
+        }
+        if !got_bytes {
+            let wait_ms = (frame_ms - acc_ms).round().to_i64()
+            if wait_ms < 1 {
+                std.sys.Clock.sleep(std.time.millis(1))
+            } else if wait_ms > 50 {
+                std.sys.Clock.sleep(std.time.millis(50))
+            } else {
+                std.sys.Clock.sleep(std.time.millis(wait_ms))
+            }
+        }
     }
     processed
 }
 
 /// Listen on `port` (0 = ephemeral) and handle up to `max_connections`
 /// connections; returns the bound port. Used by `bloodobs serve`.
-pub fn ws_serve(mut ctx: ObsContext, port: u16, password: str, max_connections: u64) -> u16 needs { std.sys.Net, std.sys.Random } {
+pub fn ws_serve(mut ctx: ObsContext, port: u16, password: str, max_connections: u64) -> u16 needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
     let addr = std.sys.SocketAddr.V4 {
         ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]),
         port,
@@ -2250,7 +2418,7 @@ test "websocket batch requests, events and broadcasts" {
 }
 
 test "websocket loopback connection serves hello, identify and requests" {
-    provide { std.sys.Net.Live, std.sys.Random.Live } {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs(), std.sys.Clock.Fixed } {
         let ctx = ObsContext.new()
         let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port: 0 }
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 }) catch { std.sys.IoError { .. } => return }
@@ -2288,5 +2456,110 @@ test "websocket loopback connection serves hello, identify and requests" {
         assert std.text.contains(text, "negotiatedRpcVersion")
         assert std.text.contains(text, "GetVersion")
         assert std.text.contains(text, "requestId")
+    }
+}
+
+test "websocket reidentify requires prior authentication" {
+    let ctx = ObsContext.new()
+    let sp = ws_make_session("secret", "salt", "challenge")
+    let out = ws_handle_message(mut ctx, mut sp, "{\"op\":3,\"d\":{\"rpcVersion\":1}}")
+    assert out.len() == 0 && sp.auth_failed && !sp.identified
+}
+
+test "websocket batch haltOnFailure stops on first error" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    let batch = "{\"op\":8,\"d\":{\"requestId\":\"b1\",\"haltOnFailure\":true,\"requests\":[{\"requestType\":\"GetSceneItemList\",\"requestId\":\"bad\",\"requestData\":{\"sceneName\":\"Nope\"}},{\"requestType\":\"GetVersion\",\"requestId\":\"ok\"}]}}"
+    let out = ws_handle_message(mut ctx, mut s, batch)
+    assert out.len() == 1
+    let m = Data.from_json(out[0]) catch { obs.JsonError { .. } => Data.new() }
+    let results = m.get_obj("d").get_array("results")
+    assert results.len() == 1
+    let batch2 = "{\"op\":8,\"d\":{\"requestId\":\"b2\",\"haltOnFailure\":false,\"requests\":[{\"requestType\":\"GetSceneItemList\",\"requestId\":\"bad\",\"requestData\":{\"sceneName\":\"Nope\"}},{\"requestType\":\"GetVersion\",\"requestId\":\"ok\"}]}}"
+    let out2 = ws_handle_message(mut ctx, mut s, batch2)
+    assert out2.len() == 1
+    let m2 = Data.from_json(out2[0]) catch { obs.JsonError { .. } => Data.new() }
+    assert m2.get_obj("d").get_array("results").len() == 2
+}
+
+test "websocket events still emit after the signal log wraps" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":2047}}")
+    ctx.signals.log_limit = 4
+    for _ in 0..6u64 { ctx.signals.emit_simple(SIGNAL_SOURCE_UPDATE, 1) }
+    assert ctx.signals.log.len() == 4
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":6,\"d\":{\"requestType\":\"SetCurrentSceneTransition\",\"requestId\":\"t\",\"requestData\":{\"transitionName\":\"Cut\"}}}")
+    let out = ws_handle_message(mut ctx, mut s, "{\"op\":6,\"d\":{\"requestType\":\"SetCurrentProgramScene\",\"requestId\":\"p\",\"requestData\":{\"sceneName\":\"Scene\"}}}")
+    let found = false
+    for o in out {
+        let mm = Data.from_json(o) catch { obs.JsonError { .. } => Data.new() }
+        if mm.get_int("op") == 5 && mm.get_obj("d").get_string("eventType") == "CurrentProgramSceneChanged" {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "websocket RemoveScene keeps program and preview valid" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("1", "CreateScene", "{\"sceneName\":\"Second\"}"))
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("2", "SetCurrentSceneTransition", "{\"transitionName\":\"Cut\"}"))
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("3", "SetCurrentProgramScene", "{\"sceneName\":\"Second\"}"))
+    let rm = ws_test_send(mut ctx, mut s, ws_test_req("4", "RemoveScene", "{\"sceneName\":\"Second\"}"))
+    assert rm.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let cp = ws_test_send(mut ctx, mut s, ws_test_req("5", "GetCurrentProgramScene", "{}"))
+    assert cp.get_obj("d").get_obj("responseData").get_string("sceneName") == "Scene"
+    let cv = ws_test_send(mut ctx, mut s, ws_test_req("6", "GetCurrentPreviewScene", "{}"))
+    assert cv.get_obj("d").get_obj("responseData").get_string("sceneName") == "Scene"
+    assert ctx.scene_index(ctx.program_scene_id) is .Some(_)
+    assert ctx.scene_index(ctx.preview_scene_id) is .Some(_)
+}
+
+test "websocket hotkey requests execute actions" {
+    provide { std.sys.MemFs() } {
+        let ctx = ObsContext.new()
+        let s = ws_make_session("", "", "")
+        let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+        let _ = ws_test_send(mut ctx, mut s, ws_test_req("1", "TriggerHotkeyByName", "{\"hotkeyName\":\"OBSBasic.ToggleStudioMode\"}"))
+        assert ctx.studio_mode
+        let _ = ws_test_send(mut ctx, mut s, ws_test_req("2", "TriggerHotkeyByName", "{\"hotkeyName\":\"OBSBasic.StartRecording\"}"))
+        assert ctx.recording && ctx.rec_output is .Some(_)
+        let _ = ws_test_send(mut ctx, mut s, ws_test_req("3", "TriggerHotkeyByName", "{\"hotkeyName\":\"OBSBasic.StopRecording\"}"))
+        assert !ctx.recording
+        assert ctx.flush_recording()
+        let exists = std.sys.Fs.exists("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => false }
+        assert exists
+    }
+}
+
+test "websocket recording writes a file and reports its path" {
+    provide { std.sys.MemFs() } {
+        let ctx = ObsContext.new()
+        ctx.set_video_settings(VideoSettings { base_width: 16, base_height: 16, output_width: 16, output_height: 16, fps_num: 30, ..VideoSettings {} })
+        let s = ws_make_session("", "", "")
+        let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+        let sr = ws_test_send(mut ctx, mut s, ws_test_req("1", "StartRecord", "{}"))
+        assert sr.get_obj("d").get_obj("requestStatus").get_bool("result")
+        let rec = std.mem.take(mut ctx.rec_output)
+        match rec {
+            .Some(r) => {
+                let _ = r.push_context(mut ctx, 33.333)
+                ctx.advance(33.333)
+                ctx.rec_output = .Some(r)
+            },
+            .None => { assert false },
+        }
+        let st = ws_test_send(mut ctx, mut s, ws_test_req("2", "StopRecord", "{}"))
+        let rd = st.get_obj("d").get_obj("responseData")
+        assert rd.get_string("outputPath") == "recordings/bloodobs_001.mp4"
+        assert rd.get_int("outputDuration") >= 33
+        assert !ctx.recording
+        assert ctx.flush_recording()
+        let bytes = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert bytes_contains_ascii(bytes, "ftyp") && bytes_contains_ascii(bytes, "moov")
     }
 }

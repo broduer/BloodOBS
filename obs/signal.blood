@@ -89,6 +89,7 @@ pub struct SignalHub {
     pub log: Vec<SignalEvent> = Vec.new()
     pub next_id: u64 = 1
     pub log_limit: u64 = 4096
+    pub emitted: u64 = 0
 }
 
 pub fn SignalHub.new() -> SignalHub { SignalHub {} }
@@ -116,6 +117,7 @@ pub fn noop_handler(_e: SignalEvent) {}
 /// Emit a signal: record it and call every matching handler.
 pub fn SignalHub.emit(mut h: SignalHub, name: str, target: u64, params: Data) {
     let ev = SignalEvent { name: name.clone(), target, params: params.clone() }
+    h.emitted += 1
     h.log.push(ev.clone())
     if h.log.len() > h.log_limit {
         let _ = h.log.remove(0) ?? SignalEvent { name: "", target: 0, params: Data.new() }

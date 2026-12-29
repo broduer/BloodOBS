@@ -158,7 +158,7 @@ pub fn Source.has_audio(s: Source) -> bool {
         "color_source" | "image_source" | "text_gdiplus" | "text_ft2_source" | "slideshow" | "test_pattern" => false,
         "scene" | "group" => true,
         _ => match s.kind {
-            .Tone { .. } | .AudioFile { .. } | .Scene { } | .Group { } => true,
+            .Tone { .. } | .AudioFile { .. } | .Media { .. } | .Scene { } | .Group { } => true,
             _ => false,
         },
     }

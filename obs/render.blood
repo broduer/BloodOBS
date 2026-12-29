@@ -333,8 +333,8 @@ pub fn render_program_base(mut ctx: ObsContext, tick: u64, interval_ms: f32) -> 
     if ctx.transition_active {
         let from_id = ctx.transition_from_scene_id
         let to_id = if ctx.pending_program_scene_id != 0 { ctx.pending_program_scene_id } else { ctx.program_scene_id }
-        let a = render_scene_by_id(mut ctx, from_id, tick, interval_ms, 0)
-        let b = render_scene_by_id(mut ctx, to_id, tick, interval_ms, 0)
+        let a = render_source_by_id(mut ctx, from_id, tick, interval_ms, 0)
+        let b = render_source_by_id(mut ctx, to_id, tick, interval_ms, 0)
         match ctx.transition_index(ctx.active_transition_id) {
             .Some(ti) => {
                 let tr = ctx.transitions[ti].clone()
@@ -344,7 +344,7 @@ pub fn render_program_base(mut ctx: ObsContext, tick: u64, interval_ms: f32) -> 
             .None => b,
         }
     } else {
-        render_scene_by_id(mut ctx, ctx.program_scene_id, tick, interval_ms, 0)
+        render_source_by_id(mut ctx, ctx.program_scene_id, tick, interval_ms, 0)
     }
 }
 
@@ -362,7 +362,7 @@ pub fn render_program_frame(mut ctx: ObsContext, tick: u64, interval_ms: f32) ->
 /// Render the preview scene (program scene when studio mode is off).
 pub fn render_preview_frame(mut ctx: ObsContext, tick: u64, interval_ms: f32) -> Frame {
     if ctx.studio_mode {
-        let base = render_scene_by_id(mut ctx, ctx.preview_scene_id, tick, interval_ms, 0)
+        let base = render_source_by_id(mut ctx, ctx.preview_scene_id, tick, interval_ms, 0)
         let ow = ctx.video.output_width
         let oh = ctx.video.output_height
         if ow == 0 || oh == 0 || (ow == base.width && oh == base.height) { return base }
@@ -501,8 +501,20 @@ pub fn render_source_audio(mut s: Source, sample_rate: u32, speakers: SpeakerLay
     out
 }
 
-/// Mix the audio of every visible audio source in a scene (recursively).
-pub fn mix_scene_audio(mut ctx: ObsContext, scene_id: u64, sample_rate: u32, speakers: SpeakerLayout, frames: u32, depth: u32) -> AudioBuffer {
+struct AudioMixCacheEntry {
+    pub source_id: u64 = 0
+    pub buf: AudioBuffer = AudioBuffer {}
+}
+
+priv fn mix_scene_audio_cached(
+    mut ctx: ObsContext,
+    scene_id: u64,
+    sample_rate: u32,
+    speakers: SpeakerLayout,
+    frames: u32,
+    depth: u32,
+    mut cache: Vec<AudioMixCacheEntry>,
+) -> AudioBuffer {
     let out = AudioBuffer.new(sample_rate, speakers, frames)
     if depth > 8 { return out }
     let si = match ctx.scene_index(scene_id) {
@@ -522,15 +534,32 @@ pub fn mix_scene_audio(mut ctx: ObsContext, scene_id: u64, sample_rate: u32, spe
             _ => false,
         }
         let sub = if composite {
-            mix_scene_audio(mut ctx, item.source_id, sample_rate, speakers, frames, depth + 1)
+            mix_scene_audio_cached(mut ctx, item.source_id, sample_rate, speakers, frames, depth + 1, mut cache)
         } else {
-            render_source_audio(mut ctx.sources[src_idx], sample_rate, speakers, frames)
+            let cached: Option<u64> = .None
+            for i in 0..cache.len() {
+                if cache[i].source_id == item.source_id { cached = .Some(i) }
+            }
+            match cached {
+                .Some(ci) => cache[ci].buf.clone(),
+                .None => {
+                    let b = render_source_audio(mut ctx.sources[src_idx], sample_rate, speakers, frames)
+                    cache.push(AudioMixCacheEntry { source_id: item.source_id, buf: b.clone() })
+                    b
+                },
+            }
         }
         let gain = ctx.sources[src_idx].volume_mul()
         let bal = ctx.sources[src_idx].balance
         mix_audio_into(mut out, sub, gain, bal)
     }
     out
+}
+
+/// Mix the audio of every visible audio source in a scene (recursively).
+pub fn mix_scene_audio(mut ctx: ObsContext, scene_id: u64, sample_rate: u32, speakers: SpeakerLayout, frames: u32, depth: u32) -> AudioBuffer {
+    let cache: Vec<AudioMixCacheEntry> = Vec.new()
+    mix_scene_audio_cached(mut ctx, scene_id, sample_rate, speakers, frames, depth, mut cache)
 }
 
 /// Mix the program audio, crossfading during an active transition.
@@ -540,8 +569,9 @@ pub fn mix_program_audio(mut ctx: ObsContext, frames: u32) -> AudioBuffer {
     if ctx.transition_active {
         let from_id = ctx.transition_from_scene_id
         let to_id = if ctx.pending_program_scene_id != 0 { ctx.pending_program_scene_id } else { ctx.program_scene_id }
-        let a = mix_scene_audio(mut ctx, from_id, sr, spk, frames, 0)
-        let b = mix_scene_audio(mut ctx, to_id, sr, spk, frames, 0)
+        let cache: Vec<AudioMixCacheEntry> = Vec.new()
+        let a = mix_scene_audio_cached(mut ctx, from_id, sr, spk, frames, 0, mut cache)
+        let b = mix_scene_audio_cached(mut ctx, to_id, sr, spk, frames, 0, mut cache)
         match ctx.transition_index(ctx.active_transition_id) {
             .Some(ti) => {
                 let tr = ctx.transitions[ti].clone()
@@ -695,7 +725,7 @@ test "scene order, nested scenes, transitions and filters" {
     assert ctx.set_filter_enabled(red, fid, false)
     let _ = ctx.add_source_filter(red, "crop_filter", "Crop", {
         let d = Data.new()
-        d.set_bool("relative", false)
+        d.set_bool("relative", true)
         d.set_int("left", 16)
         d.set_int("top", 0)
         d.set_int("right", 0)
@@ -751,4 +781,54 @@ test "preview view and audio mixing" {
     let p1 = mix_program_audio(mut ctx, 480).data[0][0]
     let p2 = mix_program_audio(mut ctx, 480).data[0][0]
     assert p1 != p2
+}
+
+test "scene source filters apply to program rendering" {
+    let ctx = ObsContext.new()
+    ctx.set_video_settings(VideoSettings { base_width: 8, base_height: 8, output_width: 0, output_height: 0, fps_num: 30, ..VideoSettings {} })
+    let scene = ctx.program_scene_id
+    let red = ctx.add_source("Red", "color_source", {
+        let d = Data.new()
+        d.set_int("color", 0xFF0000FF)
+        d.set_int("width", 8)
+        d.set_int("height", 8)
+        d
+    })
+    let _ = ctx.add_scene_item(scene, red)
+    let before = render_program_frame(mut ctx, 0, 16.0)
+    assert before.width == 8 && before.get_pixel(0, 0) == (255, 0, 0, 255)
+    let _ = ctx.add_source_filter(scene, "crop_filter", "Crop", {
+        let d = Data.new()
+        d.set_bool("relative", true)
+        d.set_int("left", 4)
+        d.set_int("top", 0)
+        d.set_int("right", 0)
+        d.set_int("bottom", 0)
+        d
+    })
+    let after = render_program_frame(mut ctx, 0, 16.0)
+    assert after.width == 4 && after.height == 8
+    assert after.get_pixel(0, 0) == (255, 0, 0, 255)
+}
+
+test "shared audio source advances once during transition" {
+    let ctx = ObsContext.new()
+    ctx.set_audio_settings(AudioSettings { sample_rate: 48000, speakers: .Stereo })
+    let a = ctx.program_scene_id
+    let b = ctx.add_scene("B")
+    let tone = ctx.add_source("Tone", "tone_source", {
+        let d = Data.new()
+        d.set_double("frequency", 480.0)
+        d.set_double("volume", 0.5)
+        d.set_string("waveform", "sine")
+        d
+    })
+    let _ = ctx.add_scene_item(a, tone)
+    let _ = ctx.add_scene_item(b, tone)
+    assert ctx.set_program_scene(b)
+    assert ctx.transition_active
+    let _ = mix_program_audio(mut ctx, 480)
+    let src = ctx.get_source(tone) ?? Source.new(0, "", "")
+    // 480 frames at 480 Hz is 4.8 cycles: phase 0.8 when advanced once (0.6 if twice).
+    assert (src.tone_phase - 0.8).abs() < 0.001
 }

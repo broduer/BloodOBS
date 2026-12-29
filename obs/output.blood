@@ -134,6 +134,12 @@ pub struct Recording {
     pub raw_h264: Vec<u8> = Vec.new()
     pub data: Vec<u8> = Vec.new()
     pub wrote_file: bool = false
+    pub mp4_stream: bool = false
+    pub mp4_header_written: bool = false
+    pub mp4_ftyp_len: u64 = 0
+    pub mp4_payload_bytes: u64 = 0
+    pub mp4_video_meta: Vec<Mp4SampleMeta> = Vec.new()
+    pub mp4_audio_meta: Vec<Mp4SampleMeta> = Vec.new()
 }
 
 pub fn Recording.new(format: OutputFormat, path: str, width: u32, height: u32, fps_num: u32, fps_den: u32, sample_rate: u32, channels: u32) -> Recording {
@@ -153,11 +159,13 @@ pub fn Recording.new(format: OutputFormat, path: str, width: u32, height: u32, f
             r.mp4 = Mp4Muxer.new(width, height, fps_num, fps_den)
             r.mp4.brand = "isom"
             r.mp4.set_audio_pcm16(sample_rate, channels)
+            r.mp4_stream = path.len() > 0
         },
         .Mov => {
             r.mp4 = Mp4Muxer.new(width, height, fps_num, fps_den)
             r.mp4.brand = "qt  "
             r.mp4.set_audio_pcm16(sample_rate, channels)
+            r.mp4_stream = path.len() > 0
         },
         .Avi => {
             r.avi = AviWriter.new(width, height, fps_num, fps_den)
@@ -181,6 +189,12 @@ pub fn Recording.start(mut r: Recording) {
     r.data.clear()
     r.audio_pcm.clear()
     r.raw_h264.clear()
+    r.mp4_header_written = false
+    r.mp4_ftyp_len = 0
+    r.mp4_payload_bytes = 0
+    r.mp4_video_meta.clear()
+    r.mp4_audio_meta.clear()
+    r.mp4_stream = (r.format == .Mp4 || r.format == .Mov) && r.path.len() > 0
     match r.format {
         .Flv => { r.flv = FlvMuxer.new(r.width, r.height, r.fps_num, r.fps_den) },
         .Mp4 | .Mov => {
@@ -195,6 +209,41 @@ pub fn Recording.start(mut r: Recording) {
         .Y4m => { r.y4m = Y4mWriter.new(r.width, r.height, r.fps_num, r.fps_den) },
         .PngSequence => { r.png = PngSequenceWriter.new(r.path, "frame") },
         _ => {},
+    }
+}
+
+priv fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let slash: i64 = -1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { slash = i.to_i64() }
+    }
+    if slash > 0 {
+        let dir = path[0..slash.to_u64()].clone()
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+    }
+    true
+}
+
+priv fn append_file_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return false }
+    let ok = true
+    std.sys.Fs.write_all(fd, bytes) catch { std.sys.IoError { .. } => { ok = false } }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+priv fn Recording.begin_mp4_stream(mut r: Recording) needs { std.sys.Fs } {
+    let brand = if r.format == .Mov { "qt  " } else { "isom" }
+    let header = mp4_stream_header(brand)
+    if ensure_parent_dir(r.path) && write_file_bytes(r.path, header) {
+        r.mp4_header_written = true
+        r.mp4_ftyp_len = header.len() - 8
+        r.mp4_payload_bytes = 0
+        r.mp4_video_meta.clear()
+        r.mp4_audio_meta.clear()
+    } else {
+        r.mp4_stream = false
     }
 }
 
@@ -231,7 +280,23 @@ pub fn Recording.push_video(mut r: Recording, frame: Frame) -> bool needs { std.
                 r.mp4.set_avc(enc.sps.clone(), enc.pps.clone())
             }
             let avcc = h264_avcc_packet([enc.idr.clone()].to_vec())
-            r.mp4.push_video(avcc.clone(), true)
+            if r.mp4_stream {
+                if !r.mp4_header_written { r.begin_mp4_stream() }
+                if r.mp4_stream {
+                    let size = avcc.len().to_u32()
+                    let offset = r.mp4_ftyp_len + 8 + r.mp4_payload_bytes
+                    if append_file_bytes(r.path, avcc) {
+                        r.mp4_video_meta.push(Mp4SampleMeta { size, duration: r.fps_den, keyframe: true, offset })
+                        r.mp4_payload_bytes += size.to_u64()
+                    } else {
+                        r.dropped += 1
+                    }
+                } else {
+                    r.mp4.push_video(avcc.clone(), true)
+                }
+            } else {
+                r.mp4.push_video(avcc.clone(), true)
+            }
             r.video_bytes += avcc.len()
         },
         .Avi => {
@@ -243,8 +308,11 @@ pub fn Recording.push_video(mut r: Recording, frame: Frame) -> bool needs { std.
             r.video_bytes += (r.width * r.height + r.width * r.height / 2).to_u64()
         },
         .PngSequence => {
-            let _ = r.png.push_frame(f)
-            r.video_bytes += 1
+            if r.png.push_frame(f) {
+                r.video_bytes += 1
+            } else {
+                r.dropped += 1
+            }
         },
         .RawH264 => {
             let enc = h264_encode_frame(f, .Cs709, .Partial)
@@ -267,13 +335,31 @@ pub fn Recording.push_video(mut r: Recording, frame: Frame) -> bool needs { std.
 }
 
 /// Push one block of mixed audio into the output.
-pub fn Recording.push_audio(mut r: Recording, audio: AudioBuffer) -> bool {
+pub fn Recording.push_audio(mut r: Recording, audio: AudioBuffer) -> bool needs { std.sys.Fs } {
     if !r.active || audio.frames == 0 { return false }
     let pcm = audio.to_packed_s16()
     let n = pcm.len()
     match r.format {
         .Avi => { r.avi.push_audio_pcm16(pcm) },
-        .Mp4 | .Mov => { r.mp4.push_audio_pcm16(pcm, audio.frames) },
+        .Mp4 | .Mov => {
+            if r.mp4_stream {
+                if !r.mp4_header_written { r.begin_mp4_stream() }
+                if r.mp4_stream {
+                    let size = pcm.len().to_u32()
+                    let offset = r.mp4_ftyp_len + 8 + r.mp4_payload_bytes
+                    if append_file_bytes(r.path, pcm) {
+                        r.mp4_audio_meta.push(Mp4SampleMeta { size, duration: audio.frames, keyframe: true, offset })
+                        r.mp4_payload_bytes += size.to_u64()
+                    } else {
+                        r.dropped += 1
+                    }
+                } else {
+                    r.mp4.push_audio_pcm16(pcm, audio.frames)
+                }
+            } else {
+                r.mp4.push_audio_pcm16(pcm, audio.frames)
+            }
+        },
         .Wav => { r.audio_pcm.push_bytes(pcm.clone()) },
         _ => {},
     }
@@ -305,10 +391,54 @@ pub fn Recording.duration_ms(r: Recording) -> u64 {
     if v_ms > a_ms { v_ms } else { a_ms }
 }
 
+priv fn Recording.finish_streaming_mp4(mut r: Recording) -> bool needs { std.sys.Fs } {
+    r.active = false
+    let moov = mp4_stream_moov(r.width, r.height, r.fps_num, r.fps_den, r.sps, r.pps, r.sample_rate, r.channels, r.mp4_video_meta, r.mp4_audio_meta)
+    let size_bytes = mp4_mdat_size(r.mp4_payload_bytes)
+    let fd = std.sys.Fs.open(r.path, .ReadWrite) catch {
+        std.sys.IoError { .. } => {
+            r.wrote_file = false
+            return false
+        },
+    }
+    let ok1 = true
+    let _ = std.sys.Fs.write_at(fd, r.mp4_ftyp_len, size_bytes) catch {
+        std.sys.IoError { .. } => {
+            ok1 = false
+            0u64
+        },
+    }
+    let ok2 = true
+    if ok1 {
+        let moov_at = r.mp4_ftyp_len + 8 + r.mp4_payload_bytes
+        let _ = std.sys.Fs.write_at(fd, moov_at, moov) catch {
+            std.sys.IoError { .. } => {
+                ok2 = false
+                0u64
+            },
+        }
+    } else {
+        ok2 = false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    r.wrote_file = ok1 && ok2
+    r.wrote_file
+}
+
 /// Finalize the container, write it to `r.path` (except PNG sequences which are
 /// written per frame) and return the assembled bytes.
 pub fn Recording.finish(mut r: Recording) -> Vec<u8> needs { std.sys.Fs } {
     if !r.active { return r.data.clone() }
+    if r.mp4_stream && (r.format == .Mp4 || r.format == .Mov) && r.mp4_header_written {
+        let _ = r.finish_streaming_mp4()
+        let out = if r.wrote_file {
+            std.sys.Fs.read(r.path) catch { std.sys.IoError { .. } => Vec.new() }
+        } else {
+            Vec.new()
+        }
+        r.data = out.clone()
+        return out
+    }
     let out = match r.format {
         .Flv => r.flv.finish(),
         .Mp4 | .Mov => r.mp4.finish(),
@@ -321,10 +451,91 @@ pub fn Recording.finish(mut r: Recording) -> Vec<u8> needs { std.sys.Fs } {
     }
     r.active = false
     r.data = out.clone()
-    if r.path.len() > 0 && r.format != .PngSequence && r.format != .Null {
+    if r.format == .PngSequence {
+        r.wrote_file = r.frames > 0 && r.png.written == r.frames
+    } else if r.path.len() > 0 && r.format != .Null {
         r.wrote_file = write_file_bytes(r.path, out)
     }
     out
+}
+
+/// Finalize the recording and write it to disk without reading the file back
+/// into memory. Returns whether the output was written successfully.
+pub fn Recording.finish_file(mut r: Recording) -> bool needs { std.sys.Fs } {
+    if !r.active { return r.wrote_file }
+    if r.mp4_stream && (r.format == .Mp4 || r.format == .Mov) {
+        if r.mp4_header_written { return r.finish_streaming_mp4() }
+        r.mp4_stream = false
+    }
+    if r.path.len() > 0 && r.format != .PngSequence && r.format != .Null {
+        let _ = ensure_parent_dir(r.path)
+    }
+    let _out = r.finish()
+    r.data.clear()
+    r.wrote_file
+}
+
+/// Start recording the context's program output to a numbered MP4 file under
+/// `recordings/` (used by the WebSocket server and hotkeys).
+pub fn ObsContext.start_recording_output(mut ctx: ObsContext) -> bool {
+    if ctx.recording { return false }
+    let n = ctx.rec_next_index
+    ctx.rec_next_index += 1
+    let name = if n < 10 {
+        "recordings/bloodobs_00${n}.mp4"
+    } else if n < 100 {
+        "recordings/bloodobs_0${n}.mp4"
+    } else {
+        "recordings/bloodobs_${n}.mp4"
+    }
+    let r = start_recording(ctx, .Mp4, name)
+    ctx.recording_path = name
+    ctx.rec_output = .Some(r)
+    ctx.mark_recording(true)
+    true
+}
+
+/// Stop the active recording output and queue it for finalization (see
+/// `flush_recording`). Returns (output path, duration ms).
+pub fn ObsContext.stop_recording_output(mut ctx: ObsContext) -> Option<(str, u64)> {
+    if !ctx.recording { return .None }
+    let rec = std.mem.take(mut ctx.rec_output)
+    let path = ctx.recording_path.clone()
+    let dur: u64 = 0
+    match rec {
+        .Some(r) => {
+            dur = r.duration_ms()
+            ctx.rec_pending_finalize = .Some(r)
+        },
+        .None => { dur = ctx.recording_ms },
+    }
+    ctx.mark_recording(false)
+    .Some((path, dur))
+}
+
+/// Write any stopped recording output to disk.
+pub fn ObsContext.flush_recording(mut ctx: ObsContext) -> bool needs { std.sys.Fs } {
+    let pending = std.mem.take(mut ctx.rec_pending_finalize)
+    match pending {
+        .Some(r) => r.finish_file(),
+        .None => false,
+    }
+}
+
+/// Number of video frames captured by the active recording output.
+pub fn ObsContext.recording_frames(ctx: ObsContext) -> u64 {
+    match ctx.rec_output {
+        .Some(r) => r.frames,
+        .None => 0,
+    }
+}
+
+/// Bytes encoded by the active recording output so far.
+pub fn ObsContext.recording_bytes(ctx: ObsContext) -> u64 {
+    match ctx.rec_output {
+        .Some(r) => r.video_bytes + r.audio_bytes,
+        .None => 0,
+    }
 }
 
 /// Convenience: create, start and return a recording for a context's program output.
@@ -472,4 +683,55 @@ test "output registry and format inference" {
     assert output_format_extension(.Flv) == ".flv"
     assert output_id_format("flv_output") == .Flv
     assert output_type_infos().len() == 9
+}
+
+test "streaming mp4 recording writes samples during capture and finalizes on stop" {
+    provide { std.sys.MemFs() } {
+        let ctx = ObsContext.new()
+        ctx.set_video_settings(VideoSettings { base_width: 32, base_height: 24, output_width: 32, output_height: 24, fps_num: 30, ..VideoSettings {} })
+        ctx.set_audio_settings(AudioSettings { sample_rate: 48000, speakers: .Stereo })
+        let scene = ctx.program_scene_id
+        let red = ctx.add_source("Red", "color_source", {
+            let d = Data.new()
+            d.set_int("color", 0xFF0000FF)
+            d.set_int("width", 32)
+            d.set_int("height", 24)
+            d
+        })
+        let _ = ctx.add_scene_item(scene, red)
+        let tone = ctx.add_source("Tone", "tone_source", Data.new())
+        let _ = ctx.add_scene_item(scene, tone)
+        assert ctx.start_recording_output()
+        assert ctx.recording && ctx.recording_frames() == 0
+        let rec = std.mem.take(mut ctx.rec_output)
+        match rec {
+            .Some(r) => {
+                for _ in 0..3u64 {
+                    let _ = r.push_context(mut ctx, 33.333)
+                    ctx.advance(33.333)
+                }
+                // Samples are streamed to disk instead of being retained in the muxer.
+                assert r.mp4_stream && r.mp4_header_written
+                assert r.mp4_video_meta.len() == 3 && r.mp4_audio_meta.len() == 3
+                assert r.mp4.video_samples.len() == 0 && r.mp4.audio_samples.len() == 0
+                let mid = std.sys.Fs.read(r.path) catch { std.sys.IoError { .. } => Vec.new() }
+                assert bytes_contains_ascii(mid, "ftyp") && bytes_contains_ascii(mid, "mdat")
+                assert !bytes_contains_ascii(mid, "moov")
+                ctx.rec_output = .Some(r)
+            },
+            .None => { assert false },
+        }
+        match ctx.stop_recording_output() {
+            .Some(info) => {
+                assert info.0 == "recordings/bloodobs_001.mp4"
+                assert info.1 >= 99 && info.1 <= 101
+            },
+            .None => { assert false },
+        }
+        assert !ctx.recording
+        assert ctx.flush_recording()
+        let done = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert bytes_contains_ascii(done, "ftyp") && bytes_contains_ascii(done, "mdat") && bytes_contains_ascii(done, "moov")
+        assert bytes_contains_ascii(done, "avc1") && bytes_contains_ascii(done, "sowt")
+    }
 }

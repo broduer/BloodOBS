@@ -51,6 +51,9 @@ pub struct ObsContext {
     pub streaming: bool = false
     pub streaming_ms: u64 = 0
     pub recording_path: str = ""
+    pub rec_output: Option<Recording> = .None
+    pub rec_pending_finalize: Option<Recording> = .None
+    pub rec_next_index: u64 = 1
     pub profile_name: str = "Untitled"
     pub collection_name: str = "Untitled"
 }
@@ -238,10 +241,20 @@ pub fn ObsContext.update_source_settings(mut ctx: ObsContext, source_id: u64, se
     }
 }
 
-/// Load external assets (images, slideshows, media, stinger frames, wipes).
+/// Load external assets (images, slideshows, media, filter masks/LUTs, stinger frames, wipes).
 pub fn ObsContext.prepare_all(mut ctx: ObsContext) needs { std.sys.Fs } {
     for i in 0..ctx.sources.len() {
         prepare_source(mut ctx.sources[i])
+        let nf = ctx.sources[i].filters.len()
+        for j in 0..nf {
+            prepare_filter(mut ctx.sources[i].filters[j])
+        }
+    }
+    for i in 0..ctx.scenes.len() {
+        let nf = ctx.scenes[i].filters.len()
+        for j in 0..nf {
+            prepare_filter(mut ctx.scenes[i].filters[j])
+        }
     }
     for i in 0..ctx.transitions.len() {
         prepare_transition(mut ctx.transitions[i])
@@ -787,4 +800,45 @@ test "studio mode, cut transition and source controls" {
     ctx.mark_recording(false)
     assert ctx.signals.count(SIGNAL_RECORD_START, 0) == 1
     assert ctx.signals.count(SIGNAL_RECORD_STOP, 0) == 1
+}
+
+test "prepare_all loads filter masks and LUTs and path changes clear stale assets" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/assets") ?? ()
+        let png = encode_png_frame(Frame.filled(4, 4, 255, 0, 0, 255))
+        let _ = write_file_bytes("/assets/mask.png", png)
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+        let _ = write_file_bytes("/assets/lut.cube", std.bytes.of_str(cube))
+        let ctx = ObsContext.new()
+        let red = ctx.add_source("Red", "color_source", Data.new())
+        let _ = ctx.add_source_filter(red, "mask_filter_v2", "Mask", {
+            let d = Data.new()
+            d.set_string("type", "mask_image_filter.effect")
+            d.set_string("image_path", "/assets/mask.png")
+            d
+        })
+        let _ = ctx.add_source_filter(red, "clut_filter", "LUT", {
+            let d = Data.new()
+            d.set_string("image_path", "/assets/lut.cube")
+            d
+        })
+        ctx.prepare_all()
+        let src = ctx.get_source(red) ?? Source.new(0, "", "")
+        assert src.filters[0].mask_image is .Some(_)
+        assert src.filters[1].lut is .Some(_)
+
+        let img = ctx.add_source("Img", "image_source", {
+            let d = Data.new()
+            d.set_string("file", "/assets/mask.png")
+            d
+        })
+        ctx.prepare_all()
+        let before = ctx.get_source(img) ?? Source.new(0, "", "")
+        assert before.loaded_image is .Some(_)
+        let upd = Data.new()
+        upd.set_string("file", "/assets/other.png")
+        assert ctx.update_source_settings(img, upd)
+        let after = ctx.get_source(img) ?? Source.new(0, "", "")
+        assert after.loaded_image is .None
+    }
 }
