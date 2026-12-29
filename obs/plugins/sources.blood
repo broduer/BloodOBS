@@ -1,0 +1,768 @@
+/// Built-in source plugins (plugins/image-source, obs-text, obs-slideshow,
+/// obs-ffmpeg, win-capture) plus BloodOBS test-pattern/tone sources:
+/// registry metadata, settings defaults, properties, asset preparation and
+/// playback/animation state updates.
+namespace obs
+
+pub fn source_display_name(source_type: str) -> str {
+    match source_type {
+        "color_source" => "Color Source",
+        "color_source_v2" => "Color Source",
+        "color_source_v3" => "Color Source",
+        "image_source" => "Image",
+        "slideshow" => "Image Slide Show",
+        "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" | "text_ft2_source" => "Text (GDI+)",
+        "ffmpeg_source" => "Media Source",
+        "audio_file_source" => "Audio File",
+        "monitor_capture" | "display_capture" => "Display Capture",
+        "window_capture" => "Window Capture",
+        "game_capture" => "Game Capture",
+        "test_pattern" => "Test Pattern",
+        "tone_source" => "Audio Tone",
+        "scene" => "Scene",
+        "group" => "Group",
+        _ => "Source",
+    }
+}
+
+pub fn pattern_kind_from_name(name: str) -> PatternKind {
+    match name {
+        "checkerboard" => .Checkerboard,
+        "gradient" => .Gradient,
+        "noise" => .Noise,
+        "color_bars" => .ColorBars,
+        _ => .SmpteBars,
+    }
+}
+
+pub fn pattern_kind_name(k: PatternKind) -> str {
+    match k {
+        .SmpteBars => "smpte_bars",
+        .Checkerboard => "checkerboard",
+        .Gradient => "gradient",
+        .Noise => "noise",
+        .ColorBars => "color_bars",
+    }
+}
+
+/// Registry metadata for every built-in source type.
+pub fn source_type_infos() -> Vec<SourceTypeInfo> {
+    let out = Vec.new()
+    out.push(SourceTypeInfo { id: "color_source", name: "Color Source", kind: .Input, output_flags: SOURCE_VIDEO, caps: 0 })
+    out.push(SourceTypeInfo { id: "image_source", name: "Image", kind: .Input, output_flags: SOURCE_VIDEO, caps: 0 })
+    out.push(SourceTypeInfo { id: "slideshow", name: "Image Slide Show", kind: .Input, output_flags: SOURCE_VIDEO, caps: 0 })
+    out.push(SourceTypeInfo { id: "text_gdiplus", name: "Text (GDI+)", kind: .Input, output_flags: SOURCE_VIDEO, caps: 0 })
+    out.push(SourceTypeInfo { id: "ffmpeg_source", name: "Media Source", kind: .Input, output_flags: SOURCE_VIDEO | SOURCE_AUDIO, caps: 0 })
+    out.push(SourceTypeInfo { id: "audio_file_source", name: "Audio File", kind: .Input, output_flags: SOURCE_AUDIO, caps: 0 })
+    out.push(SourceTypeInfo { id: "monitor_capture", name: "Display Capture", kind: .Input, output_flags: SOURCE_VIDEO | SOURCE_AUDIO, caps: 0 })
+    out.push(SourceTypeInfo { id: "window_capture", name: "Window Capture", kind: .Input, output_flags: SOURCE_VIDEO | SOURCE_AUDIO, caps: 0 })
+    out.push(SourceTypeInfo { id: "game_capture", name: "Game Capture", kind: .Input, output_flags: SOURCE_VIDEO | SOURCE_AUDIO, caps: 0 })
+    out.push(SourceTypeInfo { id: "test_pattern", name: "Test Pattern", kind: .Input, output_flags: SOURCE_VIDEO, caps: 0 })
+    out.push(SourceTypeInfo { id: "tone_source", name: "Audio Tone", kind: .Input, output_flags: SOURCE_AUDIO, caps: 0 })
+    out.push(SourceTypeInfo { id: "scene", name: "Scene", kind: .Input, output_flags: SOURCE_VIDEO | SOURCE_AUDIO | SOURCE_COMPOSITE, caps: 0 })
+    out.push(SourceTypeInfo { id: "group", name: "Group", kind: .Input, output_flags: SOURCE_VIDEO | SOURCE_AUDIO | SOURCE_COMPOSITE, caps: 0 })
+    out
+}
+
+/// Default settings for a built-in source (obs_*_defaults).
+pub fn source_defaults(source_type: str) -> Data {
+    let d = Data.new()
+    match source_type {
+        "color_source" => {
+            d.set_int("color", 0xFFFFFFFF)
+            d.set_int("width", 400)
+            d.set_int("height", 400)
+        },
+        "color_source_v2" => {
+            d.set_int("color", 0xFFFFFFFF)
+            d.set_int("width", 1920)
+            d.set_int("height", 1080)
+        },
+        "color_source_v3" => {
+            d.set_int("color", 0xFFD1D1D1)
+            d.set_int("width", 1920)
+            d.set_int("height", 1080)
+        },
+        "image_source" => {
+            d.set_string("file", "")
+            d.set_bool("unload", false)
+            d.set_bool("linear_alpha", false)
+        },
+        "slideshow" => {
+            d.set_int("slide_time", 8000)
+            d.set_int("transition_speed", 700)
+            d.set_string("transition", "fade")
+            d.set_string("use_custom_size", "auto")
+            d.set_bool("loop", true)
+            d.set_bool("randomize", false)
+            d.set_bool("hide", false)
+            d.set_string("playback_behavior", "always_play")
+            d.set_string("slide_mode", "mode_auto")
+        },
+        "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" | "text_ft2_source" => {
+            d.set_string("text", "Text")
+            d.set_obj("font", {
+                let f = Data.new()
+                f.set_string("face", "Arial")
+                f.set_int("size", 36)
+                f.set_int("flags", 0)
+                f.set_string("style", "Regular")
+                f
+            })
+            d.set_int("color", 0xFFFFFF)
+            d.set_int("opacity", 100)
+            d.set_bool("gradient", false)
+            d.set_int("gradient_color", 0xFFFFFF)
+            d.set_double("gradient_dir", 90.0)
+            d.set_int("gradient_opacity", 100)
+            d.set_int("bk_color", 0x000000)
+            d.set_int("bk_opacity", 0)
+            d.set_string("align", "left")
+            d.set_string("valign", "top")
+            d.set_bool("outline", false)
+            d.set_int("outline_size", 2)
+            d.set_int("outline_color", 0x000000)
+            d.set_int("outline_opacity", 100)
+            d.set_bool("vertical", false)
+            d.set_bool("extents", true)
+            d.set_bool("extents_wrap", false)
+            d.set_int("extents_cx", 0)
+            d.set_int("extents_cy", 0)
+            d.set_int("transform", 0)
+        },
+        "ffmpeg_source" | "audio_file_source" => {
+            d.set_string("local_file", "")
+            d.set_bool("looping", false)
+            d.set_bool("restart_on_activate", true)
+            d.set_bool("close_when_inactive", false)
+            d.set_bool("hw_decode", false)
+            d.set_bool("clear_on_media_end", true)
+            d.set_int("speed_percent", 100)
+            d.set_double("fps", 30.0)
+        },
+        "monitor_capture" | "display_capture" => {
+            d.set_int("monitor", 0)
+            d.set_string("method", "automatic")
+            d.set_bool("capture_cursor", true)
+        },
+        "window_capture" => {
+            d.set_string("window", "")
+            d.set_string("method", "automatic")
+            d.set_bool("cursor", true)
+        },
+        "game_capture" => {
+            d.set_string("capture_mode", "any_fullscreen")
+            d.set_string("window", "")
+        },
+        "test_pattern" => {
+            d.set_string("pattern", "smpte_bars")
+            d.set_int("width", 1920)
+            d.set_int("height", 1080)
+            d.set_int("seed", 1)
+            d.set_bool("animate", false)
+        },
+        "tone_source" => {
+            d.set_double("frequency", 440.0)
+            d.set_double("volume", 0.5)
+            d.set_string("waveform", "sine")
+        },
+        "scene" | "group" => {},
+        _ => {},
+    }
+    d
+}
+
+/// OBS-style property list for a source type (drives settings dialogs).
+pub fn source_properties(source_type: str) -> Properties {
+    let p = Properties.new()
+    match source_type {
+        "color_source" | "color_source_v2" | "color_source_v3" => {
+            p.add_color("color", "Color", 0xFFD1D1D1)
+            p.add_int("width", "Width", 1920, 1, 16384)
+            p.add_int("height", "Height", 1080, 1, 16384)
+        },
+        "image_source" => {
+            p.add_path("file", "Image File", "Images (*.png;*.bmp;*.jpg;*.jpeg;*.gif;*.qoi)", "")
+            p.add_bool("unload", "Unload image when not showing", false)
+            p.add_bool("linear_alpha", "Apply alpha in linear space", false)
+        },
+        "slideshow" => {
+            p.add_editable_list("files", "Images", "")
+            p.add_int("slide_time", "Slide Time (ms)", 8000, 50, 3600000)
+            p.add_int("transition_speed", "Transition Speed (ms)", 700, 0, 60000)
+            p.add_list("transition", "Transition", .Dropdown, "fade")
+            p.add_item("transition", "fade", "Fade")
+            p.add_item("transition", "cut", "Cut")
+            p.add_item("transition", "swipe", "Swipe")
+            p.add_bool("loop", "Loop", true)
+            p.add_bool("randomize", "Randomize", false)
+            p.add_list("use_custom_size", "Canvas Size", .Dropdown, "auto")
+            p.add_item("use_custom_size", "auto", "Automatic")
+            p.add_item("use_custom_size", "1920x1080", "1920x1080")
+            p.add_item("use_custom_size", "1280x720", "1280x720")
+        },
+        "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" | "text_ft2_source" => {
+            p.add_text("text", "Text", "Text", true)
+            p.add_font("font", "Font", "Arial")
+            p.add_color("color", "Color 1", 0xFFFFFF)
+            p.add_int_slider("opacity", "Opacity", 100, 0, 100, 1)
+            p.add_bool("gradient", "Gradient", false)
+            p.add_color("gradient_color", "Color 2", 0xFFFFFF)
+            p.add_int_slider("gradient_opacity", "Gradient Opacity", 100, 0, 100, 1)
+            p.add_float_slider("gradient_dir", "Gradient Direction", 90.0, 0.0, 360.0, 1.0)
+            p.add_color("bk_color", "Background Color", 0x000000)
+            p.add_int_slider("bk_opacity", "Background Opacity", 0, 0, 100, 1)
+            p.add_list("align", "Horizontal Align", .Dropdown, "left")
+            p.add_item("align", "left", "Left")
+            p.add_item("align", "center", "Center")
+            p.add_item("align", "right", "Right")
+            p.add_list("valign", "Vertical Align", .Dropdown, "top")
+            p.add_item("valign", "top", "Top")
+            p.add_item("valign", "center", "Center")
+            p.add_item("valign", "bottom", "Bottom")
+            p.add_bool("outline", "Outline", false)
+            p.add_int("outline_size", "Outline Size", 2, 0, 64)
+            p.add_color("outline_color", "Outline Color", 0x000000)
+            p.add_int("extents_cx", "Extents Width", 0, 0, 16384)
+            p.add_int("extents_cy", "Extents Height", 0, 0, 16384)
+        },
+        "ffmpeg_source" | "audio_file_source" => {
+            p.add_path("local_file", "Local File", "Media Files (*.wav;*.png;*.jpg;*.bmp)", "")
+            p.add_bool("looping", "Loop", false)
+            p.add_bool("restart_on_activate", "Restart on activate", true)
+            p.add_int("speed_percent", "Speed", 100, 1, 1000)
+            p.add_float("fps", "Frame Sequence FPS", 30.0, 1.0, 240.0)
+        },
+        "monitor_capture" | "display_capture" => {
+            p.add_int("monitor", "Display", 0, 0, 16)
+            p.add_bool("capture_cursor", "Capture Cursor", true)
+        },
+        "window_capture" => {
+            p.add_text("window", "Window", "", false)
+            p.add_bool("cursor", "Capture Cursor", true)
+        },
+        "game_capture" => {
+            p.add_list("capture_mode", "Mode", .Dropdown, "any_fullscreen")
+            p.add_item("capture_mode", "any_fullscreen", "Capture any fullscreen application")
+            p.add_item("capture_mode", "window", "Capture specific window")
+            p.add_text("window", "Window", "", false)
+        },
+        "test_pattern" => {
+            p.add_list("pattern", "Pattern", .Dropdown, "smpte_bars")
+            p.add_item("pattern", "smpte_bars", "SMPTE Bars")
+            p.add_item("pattern", "color_bars", "Color Bars")
+            p.add_item("pattern", "checkerboard", "Checkerboard")
+            p.add_item("pattern", "gradient", "Gradient")
+            p.add_item("pattern", "noise", "Noise")
+            p.add_int("width", "Width", 1920, 1, 16384)
+            p.add_int("height", "Height", 1080, 1, 16384)
+            p.add_int("seed", "Seed", 1, 0, 2147483647)
+            p.add_bool("animate", "Animate", false)
+        },
+        "tone_source" => {
+            p.add_float("frequency", "Frequency (Hz)", 440.0, 1.0, 20000.0)
+            p.add_float_slider("volume", "Volume", 0.5, 0.0, 1.0, 0.01)
+            p.add_list("waveform", "Waveform", .Dropdown, "sine")
+            p.add_item("waveform", "sine", "Sine")
+            p.add_item("waveform", "square", "Square")
+            p.add_item("waveform", "triangle", "Triangle")
+            p.add_item("waveform", "saw", "Saw")
+            p.add_item("waveform", "noise", "Noise")
+        },
+        _ => {},
+    }
+    p
+}
+
+pub fn text_align_from_name(name: str) -> TextAlign {
+    match name {
+        "center" => .Center,
+        "right" => .Right,
+        _ => .Left,
+    }
+}
+
+pub fn text_valign_from_name(name: str) -> TextVAlign {
+    match name {
+        "center" => .Center,
+        "bottom" => .Bottom,
+        _ => .Top,
+    }
+}
+
+pub fn text_align_name(a: TextAlign) -> str {
+    match a {
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+    }
+}
+
+pub fn text_valign_name(a: TextVAlign) -> str {
+    match a {
+        .Top => "top",
+        .Center => "center",
+        .Bottom => "bottom",
+    }
+}
+
+pub fn source_text_scale(font_size: u32) -> u32 {
+    let s = ((font_size.to_f32() / 8.0).round()).to_i32()
+    if s < 1 { 1 } else { s.to_u32() }
+}
+
+/// Compute the pixel size of a text source (text extents + outline/background padding).
+pub fn text_source_dims(text: str, font_size: u32, outline: bool, outline_size: u32, extents_cx: i64, extents_cy: i64) -> (u32, u32) {
+    let scale = source_text_scale(font_size)
+    let (tw, th) = text_size(text, scale)
+    let pad: u32 = if outline { outline_size * scale + 2 } else { 2 }
+    let w = tw + pad * 2
+    let h = th + pad * 2
+    if w == 0 { w = 1 }
+    if h == 0 { h = 1 }
+    if extents_cx > 0 { w = extents_cx.to_u32() }
+    if extents_cy > 0 { h = extents_cy.to_u32() }
+    (w, h)
+}
+
+/// Merge `settings` under the type defaults and rebuild the typed `SourceKind`.
+pub fn apply_source_settings(mut s: Source, settings: Data) {
+    let merged = source_defaults(s.source_type).with(settings)
+    s.settings = merged
+    let st = s.source_type.clone()
+    match st {
+        "color_source" | "color_source_v2" | "color_source_v3" => {
+            let c = s.settings.get_int("color").to_u32()
+            let w = std.num.clamp(s.settings.get_int("width").to_i32(), 1, 16384).to_u32()
+            let h = std.num.clamp(s.settings.get_int("height").to_i32(), 1, 16384).to_u32()
+            s.kind = .Color { color: c, width: w, height: h }
+            s.width = w
+            s.height = h
+        },
+        "image_source" => {
+            let path = s.settings.get_string("file")
+            s.kind = .Image {
+                path: path.clone(),
+                unload: s.settings.get_bool("unload"),
+                linear_alpha: s.settings.get_bool("linear_alpha"),
+            }
+        },
+        "slideshow" => {
+            let interval = s.settings.get_int("slide_time")
+            let crossfade = s.settings.get_string("transition") == "fade"
+            let custom = s.settings.get_string("use_custom_size")
+            s.kind = .Slideshow {
+                dir: "",
+                interval_ms: if interval < 1 { 8000 } else { interval.to_u64() },
+                loop_play: s.settings.get_bool("loop"),
+                crossfade,
+                random: s.settings.get_bool("randomize"),
+            }
+            let dims = parse_size_text(custom)
+            match dims {
+                .Some(d) => { s.width = d.0; s.height = d.1 },
+                .None => {},
+            }
+        },
+        "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" | "text_ft2_source" => {
+            let text = s.settings.get_string("text")
+            let font = s.settings.get_obj("font")
+            let face = font.get_string("face")
+            let fsize = font.get_int("size")
+            if fsize <= 0 { fsize = s.settings.get_int("font_size") }
+            if fsize <= 0 { fsize = 36 }
+            let font_size = fsize.to_u32()
+            let color = s.settings.get_int("color").to_u32()
+            let outline = s.settings.get_bool("outline")
+            let outline_color = s.settings.get_int("outline_color").to_u32()
+            let outline_size = std.num.clamp(s.settings.get_int("outline_size").to_i32(), 0, 1000).to_u32()
+            let align = text_align_from_name(s.settings.get_string("align"))
+            let valign = text_valign_from_name(s.settings.get_string("valign"))
+            let gradient = s.settings.get_bool("gradient")
+            let gradient_color = s.settings.get_int("gradient_color").to_u32()
+            let scale = source_text_scale(font_size)
+            s.kind = .Text {
+                text: text.clone(),
+                font: face.clone(),
+                font_size,
+                color,
+                outline,
+                outline_color,
+                outline_size,
+                align,
+                valign,
+                gradient,
+                gradient_color,
+                scale,
+            }
+            let (w, h) = text_source_dims(text, font_size, outline, outline_size, s.settings.get_int("extents_cx"), s.settings.get_int("extents_cy"))
+            s.width = w
+            s.height = h
+        },
+        "ffmpeg_source" | "audio_file_source" => {
+            let path = s.settings.get_string("local_file")
+            let speed_pct = s.settings.get_int("speed_percent")
+            let speed: f32 = if speed_pct <= 0 { 1.0 } else { (speed_pct.to_f32() / 100.0) }
+            s.kind = .Media {
+                path: path.clone(),
+                loop_play: s.settings.get_bool("looping"),
+                speed,
+                restart_on_activate: s.settings.get_bool("restart_on_activate"),
+            }
+            let fps = s.settings.get_double("fps").to_f32()
+            if fps > 0.0 { s.media_fps = fps }
+        },
+        "monitor_capture" | "display_capture" => {
+            let mon = std.num.clamp(s.settings.get_int("monitor").to_i32(), 0, 1000).to_u32()
+            s.kind = .Capture {
+                mode: .Display,
+                monitor: mon,
+                title: "Display ${mon + 1}".clone(),
+                cursor: s.settings.get_bool("capture_cursor"),
+            }
+            if s.width == 0 { s.width = 1920 }
+            if s.height == 0 { s.height = 1080 }
+        },
+        "window_capture" => {
+            let title = s.settings.get_string("window")
+            s.kind = .Capture {
+                mode: .Window,
+                monitor: 0,
+                title: title.clone(),
+                cursor: s.settings.get_bool("cursor"),
+            }
+            if s.width == 0 { s.width = 1920 }
+            if s.height == 0 { s.height = 1080 }
+        },
+        "game_capture" => {
+            let title = s.settings.get_string("window")
+            s.kind = .Capture {
+                mode: .Game,
+                monitor: 0,
+                title: title.clone(),
+                cursor: false,
+            }
+            if s.width == 0 { s.width = 1920 }
+            if s.height == 0 { s.height = 1080 }
+        },
+        "test_pattern" => {
+            let pattern = pattern_kind_from_name(s.settings.get_string("pattern"))
+            let w = std.num.clamp(s.settings.get_int("width").to_i32(), 1, 16384).to_u32()
+            let h = std.num.clamp(s.settings.get_int("height").to_i32(), 1, 16384).to_u32()
+            let seed = s.settings.get_int("seed").to_u32()
+            let animate = s.settings.get_bool("animate")
+            s.kind = .TestPattern { pattern, width: w, height: h, seed, animate }
+            s.width = w
+            s.height = h
+        },
+        "tone_source" => {
+            let freq = s.settings.get_double("frequency").to_f32()
+            let vol = s.settings.get_double("volume").to_f32()
+            let wf = waveform_from_name(s.settings.get_string("waveform"))
+            s.kind = .Tone { frequency: freq, volume: vol, waveform: wf }
+            s.audio_active = true
+            s.width = 0
+            s.height = 0
+        },
+        "scene" => {
+            s.kind = .Scene { }
+        },
+        "group" => {
+            s.kind = .Group { }
+        },
+        _ => {},
+    }
+}
+
+priv fn parse_size_text(text: str) -> Option<(u32, u32)> {
+    let t = text.trim()
+    if t.len() == 0 || t == "auto" || t == "None" { return .None }
+    for i in 0..t.len() {
+        if t.byte(i) == 'x' || t.byte(i) == 'X' {
+            let ws = t[0..i]
+            let hs = t[(i + 1)..t.len()]
+            let w = std.num.parse_u32(ws) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            let h = std.num.parse_u32(hs) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if w == 0 || h == 0 { return .None }
+            return .Some((w, h))
+        }
+    }
+    .None
+}
+
+priv fn source_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .Dir
+}
+
+priv fn is_image_file_name(name: str) -> bool {
+    let l = name.lower()
+    l.ends_with(".png") || l.ends_with(".bmp") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".gif") || l.ends_with(".qoi")
+}
+
+/// Load the assets referenced by the source settings (images, slideshows,
+/// media files, WAV audio). Pure settings parsing happens in apply_source_settings.
+pub fn prepare_source(mut s: Source) needs { std.sys.Fs } {
+    let kind = s.kind.clone()
+    match kind {
+        .Image { path, .. } => {
+            s.loaded_image = .None
+            if path.len() > 0 {
+                match load_image_frame(path) {
+                    .Some(f) => {
+                        s.width = f.width
+                        s.height = f.height
+                        s.loaded_image = .Some(f)
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .Slideshow { .. } => {
+            s.loaded_frames.clear()
+            s.slide_files.clear()
+            let files = s.settings.get_string_array("files")
+            if files.len() > 0 {
+                for f in files {
+                    match load_image_frame(f) {
+                        .Some(img) => {
+                            s.slide_files.push(f.clone())
+                            s.loaded_frames.push(img)
+                        },
+                        .None => {},
+                    }
+                }
+            } else {
+                let dir = s.settings.get_string("dir")
+                if dir.len() > 0 && source_path_is_dir(dir) {
+                    let entries = std.sys.Fs.list(dir) catch {
+                        std.sys.IoError { .. } => return,
+                    }
+                    let names = Vec.new()
+                    for e in entries {
+                        if e.kind == .File && is_image_file_name(e.name) { names.push(e.name.clone()) }
+                    }
+                    names.sort()
+                    for name in names {
+                        let p = "${dir}/${name}"
+                        match load_image_frame(p) {
+                            .Some(img) => {
+                                s.slide_files.push(p)
+                                s.loaded_frames.push(img)
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            }
+            if s.loaded_frames.len() > 0 {
+                s.width = s.loaded_frames[0].width
+                s.height = s.loaded_frames[0].height
+                if s.slide_index >= s.loaded_frames.len() { s.slide_index = 0 }
+            }
+        },
+        .Media { path, .. } => {
+            s.loaded_image = .None
+            s.loaded_frames.clear()
+            s.loaded_audio = .None
+            if path.len() > 0 {
+                let lower = path.lower()
+                if lower.ends_with(".wav") {
+                    s.loaded_audio = load_wav_file(path)
+                    s.audio_active = true
+                    s.audio_playing = true
+                } else if source_path_is_dir(path) {
+                    let entries = std.sys.Fs.list(path) catch {
+                        std.sys.IoError { .. } => return,
+                    }
+                    let names = Vec.new()
+                    for e in entries {
+                        if e.kind == .File && is_image_file_name(e.name) { names.push(e.name.clone()) }
+                    }
+                    names.sort()
+                    for name in names {
+                        let p = "${path}/${name}"
+                        match load_image_frame(p) {
+                            .Some(img) => s.loaded_frames.push(img),
+                            .None => {},
+                        }
+                    }
+                    if s.loaded_frames.len() > 0 {
+                        s.width = s.loaded_frames[0].width
+                        s.height = s.loaded_frames[0].height
+                    }
+                } else {
+                    match load_image_frame(path) {
+                        .Some(f) => {
+                            s.width = f.width
+                            s.height = f.height
+                            s.loaded_image = .Some(f)
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .Text { text, font_size, outline, outline_size, .. } => {
+            let (w, h) = text_source_dims(text, font_size, outline, outline_size, s.settings.get_int("extents_cx"), s.settings.get_int("extents_cy"))
+            s.width = w
+            s.height = h
+        },
+        .Tone { .. } => {
+            s.audio_active = true
+        },
+        _ => {},
+    }
+}
+
+/// Advance animation/playback timers (called once per video frame).
+pub fn advance_source(mut s: Source, dt_ms: f32) {
+    let kind = s.kind.clone()
+    match kind {
+        .Slideshow { interval_ms, loop_play, random, .. } => {
+            let n = s.loaded_frames.len()
+            if n > 1 {
+                let iv = if interval_ms == 0 { 8000 } else { interval_ms }
+                s.slide_elapsed_ms += dt_ms.to_u64()
+                while s.slide_elapsed_ms >= iv {
+                    s.slide_elapsed_ms -= iv
+                    if random {
+                        let seed = (s.slide_index.wrapping_mul(1103515245) + 12345 + s.pattern_tick) & 0x7fffffff
+                        s.slide_index = seed % n
+                    } else if s.slide_index + 1 < n {
+                        s.slide_index += 1
+                    } else if loop_play {
+                        s.slide_index = 0
+                    }
+                }
+                if s.slide_index >= n { s.slide_index = 0 }
+            }
+        },
+        .Media { speed, loop_play, .. } => {
+            let n = s.loaded_frames.len()
+            if n > 1 {
+                let frame_ms = 1000.0 / s.media_fps.max(1.0)
+                s.media_elapsed_ms += dt_ms * speed
+                let idx = (s.media_elapsed_ms / frame_ms).floor().to_u64()
+                if idx >= n {
+                    if loop_play {
+                        idx = idx % n
+                        s.media_elapsed_ms = s.media_elapsed_ms % (frame_ms * n.to_f32())
+                    } else {
+                        idx = n - 1
+                    }
+                }
+                s.media_index = idx
+            }
+        },
+        .TestPattern { animate, .. } => {
+            if animate { s.pattern_tick += 1 }
+        },
+        _ => {},
+    }
+}
+
+/// Method form of advance_source for indexed source places.
+pub fn Source.advance(mut s: Source, dt_ms: f32) {
+    advance_source(mut s, dt_ms)
+}
+
+/// Register every built-in source, filter and transition type in a registry.
+pub fn register_builtin_types(mut reg: SourceRegistry) {
+    for info in source_type_infos() { reg.register(info) }
+    for info in filter_type_infos() { reg.register(info) }
+    for info in transition_type_infos() { reg.register(info) }
+}
+
+test "source registry metadata and defaults" {
+    let reg = SourceRegistry.new()
+    register_builtin_types(mut reg)
+    assert reg.has("color_source") && reg.has("image_source") && reg.has("ffmpeg_source")
+    assert reg.has("crop_filter") && reg.has("fade_transition")
+    assert reg.by_kind(.Filter).len() >= 20
+    assert reg.by_kind(.Transition).len() == 7
+    let d = source_defaults("color_source_v3")
+    assert d.get_int("color") == 0xFFD1D1D1 && d.get_int("width") == 1920
+    assert source_display_name("text_gdiplus") == "Text (GDI+)"
+    assert source_properties("color_source").has("color")
+    assert source_properties("test_pattern").has("pattern")
+    let s = Source.new(1, "Color", "color_source")
+    apply_source_settings(mut s, {
+        let x = Data.new()
+        x.set_int("color", 0xFF0000FF)
+        x.set_int("width", 320)
+        x.set_int("height", 240)
+        x
+    })
+    assert s.width == 320 && s.height == 240
+    let ok_color = match s.kind {
+        .Color { color, width, height } => color == 0xFF0000FF && width == 320 && height == 240,
+        _ => false,
+    }
+    assert ok_color
+}
+
+test "text and tone settings" {
+    let s = Source.new(1, "Text", "text_gdiplus")
+    apply_source_settings(mut s, {
+        let x = Data.new()
+        x.set_string("text", "Hello")
+        x.set_bool("outline", true)
+        x.set_string("align", "center")
+        x
+    })
+    assert s.width > 20 && s.height > 10
+    let ok_text = match s.kind {
+        .Text { text, font_size, outline, align, scale, .. } => text == "Hello" && font_size == 36 && outline && align == .Center && scale == 5,
+        _ => false,
+    }
+    assert ok_text
+    let t = Source.new(2, "Tone", "tone_source")
+    apply_source_settings(mut t, {
+        let x = Data.new()
+        x.set_double("frequency", 1000.0)
+        x
+    })
+    let ok_tone = match t.kind {
+        .Tone { frequency, volume, waveform } => frequency == 1000.0 && volume == 0.5 && waveform == .Sine,
+        _ => false,
+    }
+    assert ok_tone
+    assert t.has_audio() && !t.has_video()
+}
+
+test "slideshow advance and test pattern settings" {
+    let s = Source.new(1, "Slides", "slideshow")
+    apply_source_settings(mut s, {
+        let x = Data.new()
+        x.set_int("slide_time", 1000)
+        x.set_bool("loop", true)
+        x
+    })
+    s.loaded_frames.push(Frame.filled(4, 4, 1, 2, 3, 255))
+    s.loaded_frames.push(Frame.filled(4, 4, 4, 5, 6, 255))
+    advance_source(mut s, 600.0)
+    assert s.slide_index == 0
+    advance_source(mut s, 500.0)
+    assert s.slide_index == 1
+    advance_source(mut s, 1100.0)
+    assert s.slide_index == 0
+    let p = Source.new(2, "Pattern", "test_pattern")
+    apply_source_settings(mut p, {
+        let x = Data.new()
+        x.set_string("pattern", "checkerboard")
+        x.set_int("width", 64)
+        x.set_int("height", 32)
+        x.set_bool("animate", true)
+        x
+    })
+    let ok_pat = match p.kind {
+        .TestPattern { pattern, width, height, animate, .. } => pattern == .Checkerboard && width == 64 && height == 32 && animate,
+        _ => false,
+    }
+    assert ok_pat
+    advance_source(mut p, 16.0)
+    assert p.pattern_tick == 1
+}

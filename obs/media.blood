@@ -1,0 +1,1163 @@
+/// Media containers (libobs/media-io + plugins/obs-ffmpeg):
+/// WAV encode/decode, Y4M writer, AVI (uncompressed video + PCM audio),
+/// FLV (H.264/AVC), MP4/MOV (AVC video + PCM audio) and PNG sequence output.
+namespace obs
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+pub fn read_u32_le(v: Vec<u8>, at: u64) -> u32 { std.bytes.load_u32_le(v, at) }
+pub fn read_u32_be(v: Vec<u8>, at: u64) -> u32 { std.bytes.load_u32_be(v, at) }
+pub fn read_u16_le(v: Vec<u8>, at: u64) -> u16 { std.bytes.load_u16_le(v, at) }
+pub fn read_u16_be(v: Vec<u8>, at: u64) -> u16 { std.bytes.load_u16_be(v, at) }
+
+pub fn patch_u32_le(mut v: Vec<u8>, at: u64, x: u32) {
+    v[at] = (x & 0xff).to_u8()
+    v[at + 1] = ((x >> 8) & 0xff).to_u8()
+    v[at + 2] = ((x >> 16) & 0xff).to_u8()
+    v[at + 3] = ((x >> 24) & 0xff).to_u8()
+}
+
+pub fn patch_u32_be(mut v: Vec<u8>, at: u64, x: u32) {
+    v[at] = ((x >> 24) & 0xff).to_u8()
+    v[at + 1] = ((x >> 16) & 0xff).to_u8()
+    v[at + 2] = ((x >> 8) & 0xff).to_u8()
+    v[at + 3] = (x & 0xff).to_u8()
+}
+
+/// Whether a byte buffer contains an ASCII string (structural checks/tests).
+pub fn bytes_contains_ascii(v: Vec<u8>, needle: str) -> bool {
+    let n = needle.len()
+    let m = v.len()
+    if n == 0 { return true }
+    if n > m { return false }
+    let i = 0
+    while i + n <= m {
+        let ok = for j in 0..n {
+            if v[i + j] != needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+/// Find the first offset of an ASCII string in a byte buffer.
+pub fn find_ascii(v: Vec<u8>, needle: str) -> Option<u64> {
+    let n = needle.len()
+    let m = v.len()
+    if n == 0 { return .Some(0) }
+    if n > m { return .None }
+    let i = 0
+    while i + n <= m {
+        let ok = for j in 0..n {
+            if v[i + j] != needle.byte(j) { break false }
+        } else {
+            true
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn speakers_for_channels(ch: u32) -> SpeakerLayout {
+    match ch {
+        1 => .Mono,
+        2 => .Stereo,
+        3 => .Point2_1,
+        4 => .Point4_0,
+        6 => .Point5_1,
+        8 => .Point7_1,
+        _ => .Stereo,
+    }
+}
+
+pub fn channels_for_speakers(s: SpeakerLayout) -> u32 {
+    speaker_channels(s)
+}
+
+// ---------------------------------------------------------------------------
+// WAV (RIFF/WAVE PCM)
+// ---------------------------------------------------------------------------
+
+pub fn wav_encode_pcm16(audio: AudioBuffer) -> Vec<u8> {
+    let ch = audio.data.len().to_u32()
+    let pcm = audio.to_packed_s16()
+    wav_wrap(audio.sample_rate, ch, 16, 1, pcm)
+}
+
+pub fn wav_encode_f32(audio: AudioBuffer) -> Vec<u8> {
+    let ch = audio.data.len().to_u32()
+    let pcm = audio.to_packed_f32()
+    wav_wrap(audio.sample_rate, ch, 32, 3, pcm)
+}
+
+/// Wrap already-interleaved PCM16 bytes in a RIFF/WAVE header.
+pub fn wav_pack_pcm16(sample_rate: u32, channels: u32, pcm: Vec<u8>) -> Vec<u8> {
+    wav_wrap(sample_rate, channels, 16, 1, pcm)
+}
+
+priv fn wav_wrap(sample_rate: u32, ch: u32, bits: u32, format: u32, pcm: Vec<u8>) -> Vec<u8> {
+    let block_align = ch * (bits / 8)
+    let byte_rate = sample_rate * block_align
+    let data_size = pcm.len().to_u32()
+    let out = Vec.new()
+    out.push_str("RIFF")
+    out.push_u32_le(36 + data_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(format.to_u16())
+    out.push_u16_le(ch.to_u16())
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align.to_u16())
+    out.push_u16_le(bits.to_u16())
+    out.push_str("data")
+    out.push_u32_le(data_size)
+    out.push_bytes(pcm)
+    out
+}
+
+/// Decode a RIFF/WAVE file (PCM 8/16/24/32-bit int, 32/64-bit float) to a planar buffer.
+pub fn wav_decode(bytes: Vec<u8>) -> Option<AudioBuffer> {
+    if bytes.len() < 12 { return .None }
+    if !bytes_contains_ascii(bytes[0..4].to_vec(), "RIFF") { return .None }
+    if !bytes_contains_ascii(bytes[8..12].to_vec(), "WAVE") { return .None }
+    let format: u32 = 0
+    let channels: u32 = 0
+    let sample_rate: u32 = 0
+    let bits: u32 = 0
+    let data_at: u64 = 0
+    let data_len: u64 = 0
+    let at: u64 = 12
+    let total = bytes.len()
+    while at + 8 <= total {
+        let cid = bytes[at..at + 4].to_vec()
+        let csize = read_u32_le(bytes, at + 4).to_u64()
+        let body = at + 8
+        if bytes_contains_ascii(cid, "fmt ") && body + 16 <= total {
+            format = read_u16_le(bytes, body).to_u32()
+            channels = read_u16_le(bytes, body + 2).to_u32()
+            sample_rate = read_u32_le(bytes, body + 4)
+            bits = read_u16_le(bytes, body + 14).to_u32()
+            if format == 0xFFFE && csize >= 40 && body + 26 <= total {
+                format = read_u16_le(bytes, body + 24).to_u32()
+            }
+        } else if bytes_contains_ascii(cid, "data") {
+            data_at = body
+            let avail = if body <= total { total - body } else { 0 }
+            data_len = if csize > avail { avail } else { csize }
+        }
+        let next = body + csize + (csize % 2)
+        if next <= at { break }
+        at = next
+    }
+    if channels == 0 || sample_rate == 0 || bits == 0 || data_len == 0 { return .None }
+    let bytes_per_sample = (bits / 8).to_u64()
+    let block = bytes_per_sample * channels.to_u64()
+    if block == 0 { return .None }
+    let frames = (data_len / block).to_u32()
+    let speakers = speakers_for_channels(channels)
+    let out = AudioBuffer.new(sample_rate, speakers, frames)
+    let ch = out.data.len()
+    for c in 0..ch {
+        for i in 0..frames.to_u64() {
+            let p = data_at + i * block + c * bytes_per_sample
+            let v: f32 = if format == 3 {
+                if bits == 64 {
+                    std.f64.from_bits(std.bytes.load_u64_le(bytes, p)).to_f32()
+                } else {
+                    std.f32.from_bits(std.bytes.load_u32_le(bytes, p))
+                }
+            } else if format == 1 {
+                if bits == 8 {
+                    (bytes[p].to_f32() - 128.0) / 128.0
+                } else if bits == 16 {
+                    std.bytes.load_i16_le(bytes, p).to_f32() / 32768.0
+                } else if bits == 24 {
+                    let b0 = bytes[p].to_u32()
+                    let b1 = bytes[p + 1].to_u32()
+                    let b2 = bytes[p + 2].to_u32()
+                    let raw = b0 | (b1 << 8) | (b2 << 16)
+                    let signed = if (raw & 0x800000) != 0 { raw.to_i32() - 0x1000000 } else { raw.to_i32() }
+                    signed.to_f32() / 8388608.0
+                } else if bits == 32 {
+                    std.bytes.load_u32_le(bytes, p).to_i32().to_f32() / 2147483648.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+            out.data[c][i] = v
+        }
+    }
+    .Some(out)
+}
+
+pub fn load_wav_file(path: str) -> Option<AudioBuffer> needs { std.sys.Fs } {
+    match read_file_bytes(path) {
+        .Some(b) => wav_decode(b),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Y4M (YUV4MPEG2 raw video)
+// ---------------------------------------------------------------------------
+
+pub struct Y4mWriter {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps_num: u32 = 30
+    pub fps_den: u32 = 1
+    pub color_space: VideoColorspace = .Cs709
+    pub range: VideoRange = .Partial
+    pub out: Vec<u8> = Vec.new()
+    pub header_written: bool = false
+    pub frames: u64 = 0
+}
+
+pub fn Y4mWriter.new(width: u32, height: u32, fps_num: u32, fps_den: u32) -> Y4mWriter {
+    Y4mWriter { width, height, fps_num, fps_den }
+}
+
+pub fn Y4mWriter.push_frame(mut w: Y4mWriter, frame: Frame) {
+    if !w.header_written {
+        w.out.push_str("YUV4MPEG2 W${w.width} H${w.height} F${w.fps_num}:${w.fps_den} Ip A0:0 C420jpeg\n")
+        w.header_written = true
+    }
+    let f = if frame.width == w.width && frame.height == w.height {
+        frame.clone()
+    } else {
+        frame.scale(w.width, w.height, .Bilinear)
+    }
+    let raw = f.to_raw(.I420, w.color_space, w.range)
+    w.out.push_str("FRAME\n")
+    for p in 0..raw.planes.len() {
+        let plane = raw.planes[p]
+        let n = if p == 0 { (w.width * w.height).to_u64() } else { ((w.width + 1) / 2 * ((w.height + 1) / 2)).to_u64() }
+        w.out.push_bytes(plane[0..n])
+    }
+    w.frames += 1
+}
+
+pub fn Y4mWriter.finish(w: Y4mWriter) -> Vec<u8> { w.out.clone() }
+
+// ---------------------------------------------------------------------------
+// AVI (RIFF AVI, uncompressed BGRX video + PCM16 audio)
+// ---------------------------------------------------------------------------
+
+pub struct AviIndexEntry {
+    pub chunk_id: str = ""
+    pub flags: u32 = 0
+    pub offset: u32 = 0
+    pub size: u32 = 0
+}
+
+pub struct AviWriter {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps_num: u32 = 30
+    pub fps_den: u32 = 1
+    pub has_audio: bool = false
+    pub audio_sample_rate: u32 = 48000
+    pub audio_channels: u32 = 2
+    pub movi: Vec<u8> = Vec.new()
+    pub index: Vec<AviIndexEntry> = Vec.new()
+    pub video_frames: u64 = 0
+    pub audio_bytes: u64 = 0
+    pub audio_frames: u64 = 0
+}
+
+pub fn AviWriter.new(width: u32, height: u32, fps_num: u32, fps_den: u32) -> AviWriter {
+    AviWriter { width, height, fps_num, fps_den }
+}
+
+pub fn AviWriter.enable_audio(mut w: AviWriter, sample_rate: u32, channels: u32) {
+    w.has_audio = true
+    w.audio_sample_rate = sample_rate
+    w.audio_channels = channels
+}
+
+/// Push one RGBA frame as an uncompressed bottom-up 32-bit BGRX DIB chunk.
+pub fn AviWriter.push_frame(mut w: AviWriter, frame: Frame) {
+    let f = if frame.width == w.width && frame.height == w.height {
+        frame.clone()
+    } else {
+        frame.scale(w.width, w.height, .Bilinear)
+    }
+    let raw = f.to_raw(.BGRA, .Cs601, .Full)
+    let bgra = raw.planes[0]
+    let row_bytes = (w.width * 4).to_u64()
+    let frame_size = (row_bytes * w.height.to_u64()).to_u32()
+    let offset = (4 + w.movi.len()).to_u32()
+    w.movi.push_str("00db")
+    w.movi.push_u32_le(frame_size)
+    let y = w.height.to_i32() - 1
+    while y >= 0 {
+        let start = y.to_u32().to_u64() * row_bytes
+        w.movi.push_bytes(bgra[start..start + row_bytes])
+        y -= 1
+    }
+    if frame_size % 2 != 0 { w.movi.push_byte(0) }
+    w.index.push(AviIndexEntry { chunk_id: "00db", flags: 0x10, offset, size: frame_size })
+    w.video_frames += 1
+}
+
+/// Push interleaved PCM16 bytes as an audio chunk.
+pub fn AviWriter.push_audio_pcm16(mut w: AviWriter, bytes: Vec<u8>) {
+    let n = bytes.len().to_u32()
+    let offset = (4 + w.movi.len()).to_u32()
+    w.movi.push_str("01wb")
+    w.movi.push_u32_le(n)
+    w.movi.push_bytes(bytes)
+    if n % 2 != 0 { w.movi.push_byte(0) }
+    w.index.push(AviIndexEntry { chunk_id: "01wb", flags: 0, offset, size: n })
+    let block = w.audio_channels * 2
+    if block > 0 { w.audio_frames += (n / block).to_u64() }
+    w.audio_bytes += n.to_u64()
+}
+
+priv fn riff_list(kind: str, payload: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    out.push_str("LIST")
+    out.push_u32_le(4 + payload.len().to_u32())
+    out.push_str(kind)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn avi_avih(w: AviWriter) -> Vec<u8> {
+    let out = Vec.new()
+    let frame_bytes = w.width * w.height * 4
+    let us_per_frame = if w.fps_num > 0 { (1000000u64 * w.fps_den.to_u64() / w.fps_num.to_u64()).to_u32() } else { 33333 }
+    let audio_bps = if w.has_audio { w.audio_sample_rate * w.audio_channels * 2 } else { 0 }
+    out.push_str("avih")
+    out.push_u32_le(56)
+    out.push_u32_le(us_per_frame)
+    let den = if w.fps_den == 0 { 1 } else { w.fps_den }
+    out.push_u32_le(frame_bytes * w.fps_num / den + audio_bps)
+    out.push_u32_le(0)
+    out.push_u32_le(0x10)
+    out.push_u32_le(w.video_frames.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(if w.has_audio { 2 } else { 1 })
+    out.push_u32_le(frame_bytes)
+    out.push_u32_le(w.width)
+    out.push_u32_le(w.height)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out
+}
+
+priv fn avi_strh_video(w: AviWriter) -> Vec<u8> {
+    let out = Vec.new()
+    out.push_str("strh")
+    out.push_u32_le(56)
+    out.push_str("vids")
+    out.push_str("DIB ")
+    out.push_u32_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(w.fps_den)
+    out.push_u32_le(w.fps_num)
+    out.push_u32_le(0)
+    out.push_u32_le(w.video_frames.to_u32())
+    out.push_u32_le(w.width * w.height * 4)
+    out.push_u32_le(0xFFFFFFFF)
+    out.push_u32_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(w.width.to_u16())
+    out.push_u16_le(w.height.to_u16())
+    out
+}
+
+priv fn avi_strf_video(w: AviWriter) -> Vec<u8> {
+    let out = Vec.new()
+    out.push_str("strf")
+    out.push_u32_le(40)
+    out.push_u32_le(40)
+    out.push_u32_le(w.width)
+    out.push_u32_le(w.height)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(0)
+    out.push_u32_le(w.width * w.height * 4)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out
+}
+
+priv fn avi_strh_audio(w: AviWriter) -> Vec<u8> {
+    let out = Vec.new()
+    let block = w.audio_channels * 2
+    out.push_str("strh")
+    out.push_u32_le(56)
+    out.push_str("auds")
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(1)
+    out.push_u32_le(w.audio_sample_rate * block)
+    out.push_u32_le(0)
+    out.push_u32_le(w.audio_frames.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0xFFFFFFFF)
+    out.push_u32_le(block)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out
+}
+
+priv fn avi_strf_audio(w: AviWriter) -> Vec<u8> {
+    let out = Vec.new()
+    let block = w.audio_channels * 2
+    out.push_str("strf")
+    out.push_u32_le(18)
+    out.push_u16_le(1)
+    out.push_u16_le(w.audio_channels.to_u16())
+    out.push_u32_le(w.audio_sample_rate)
+    out.push_u32_le(w.audio_sample_rate * block)
+    out.push_u16_le(block.to_u16())
+    out.push_u16_le(16)
+    out.push_u16_le(0)
+    out
+}
+
+/// Assemble the complete AVI file.
+pub fn AviWriter.finish(w: AviWriter) -> Vec<u8> {
+    let hdrl_body = Vec.new()
+    hdrl_body.push_bytes(avi_avih(w))
+    let v_strl = Vec.new()
+    v_strl.push_bytes(avi_strh_video(w))
+    v_strl.push_bytes(avi_strf_video(w))
+    hdrl_body.push_bytes(riff_list("strl", v_strl))
+    if w.has_audio {
+        let a_strl = Vec.new()
+        a_strl.push_bytes(avi_strh_audio(w))
+        a_strl.push_bytes(avi_strf_audio(w))
+        hdrl_body.push_bytes(riff_list("strl", a_strl))
+    }
+    let hdrl = riff_list("hdrl", hdrl_body)
+    let movi_body = Vec.new()
+    movi_body.push_str("movi")
+    movi_body.push_bytes(w.movi)
+    let movi = riff_list("movi", movi_body)
+    let idx = Vec.new()
+    idx.push_str("idx1")
+    idx.push_u32_le((w.index.len() * 16).to_u32())
+    for e in w.index {
+        idx.push_str(e.chunk_id)
+        idx.push_u32_le(e.flags)
+        idx.push_u32_le(e.offset)
+        idx.push_u32_le(e.size)
+    }
+    let out = Vec.new()
+    out.push_str("RIFF")
+    out.push_u32_le((4 + hdrl.len() + movi.len() + idx.len()).to_u32())
+    out.push_str("AVI ")
+    out.push_bytes(hdrl)
+    out.push_bytes(movi)
+    out.push_bytes(idx)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// FLV (H.264/AVC video, optional AAC audio)
+// ---------------------------------------------------------------------------
+
+pub struct FlvMuxer {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps_num: u32 = 30
+    pub fps_den: u32 = 1
+    pub has_video: bool = false
+    pub has_audio: bool = false
+    pub config_tags: Vec<u8> = Vec.new()
+    pub tags: Vec<u8> = Vec.new()
+    pub last_ts_ms: u32 = 0
+    pub frame_count: u64 = 0
+    pub audio_sample_rate: u32 = 48000
+    pub audio_channels: u32 = 2
+}
+
+pub fn FlvMuxer.new(width: u32, height: u32, fps_num: u32, fps_den: u32) -> FlvMuxer {
+    FlvMuxer { width, height, fps_num, fps_den }
+}
+
+priv fn flv_tag(tag_type: u8, timestamp_ms: u32, data: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    let n = data.len().to_u32()
+    out.push_byte(tag_type)
+    out.push_byte(((n >> 16) & 0xff).to_u8())
+    out.push_byte(((n >> 8) & 0xff).to_u8())
+    out.push_byte((n & 0xff).to_u8())
+    out.push_byte(((timestamp_ms >> 16) & 0xff).to_u8())
+    out.push_byte(((timestamp_ms >> 8) & 0xff).to_u8())
+    out.push_byte((timestamp_ms & 0xff).to_u8())
+    out.push_byte(((timestamp_ms >> 24) & 0xff).to_u8())
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_bytes(data)
+    out.push_u32_be(n + 11)
+    out
+}
+
+/// Write the AVC sequence header (avcC) tag.
+pub fn FlvMuxer.set_avc(mut m: FlvMuxer, sps: Vec<u8>, pps: Vec<u8>) {
+    let cfg = h264_avc_config(sps, pps)
+    let data = Vec.new()
+    data.push_byte(0x17)
+    data.push_byte(0x00)
+    data.push_byte(0)
+    data.push_byte(0)
+    data.push_byte(0)
+    data.push_bytes(cfg)
+    m.config_tags.push_bytes(flv_tag(9, 0, data))
+    m.has_video = true
+}
+
+/// Push one AVCC-formatted H.264 sample.
+pub fn FlvMuxer.push_video(mut m: FlvMuxer, avcc: Vec<u8>, pts_ms: i64, keyframe: bool) {
+    let ts: u32 = if pts_ms < 0 { 0 } else { pts_ms.to_u32() }
+    let data = Vec.new()
+    data.push_byte(if keyframe { 0x17 } else { 0x27 })
+    data.push_byte(0x01)
+    data.push_byte(0)
+    data.push_byte(0)
+    data.push_byte(0)
+    data.push_bytes(avcc)
+    m.tags.push_bytes(flv_tag(9, ts, data))
+    if ts > m.last_ts_ms { m.last_ts_ms = ts }
+    m.frame_count += 1
+}
+
+/// Write the AAC sequence header tag.
+pub fn FlvMuxer.set_aac(mut m: FlvMuxer, sample_rate: u32, channels: u32, audio_specific_config: Vec<u8>) {
+    let data = Vec.new()
+    data.push_byte(0xAF)
+    data.push_byte(0x00)
+    data.push_bytes(audio_specific_config)
+    m.config_tags.push_bytes(flv_tag(8, 0, data))
+    m.has_audio = true
+    m.audio_sample_rate = sample_rate
+    m.audio_channels = channels
+}
+
+pub fn FlvMuxer.push_aac(mut m: FlvMuxer, raw: Vec<u8>, pts_ms: i64) {
+    let ts: u32 = if pts_ms < 0 { 0 } else { pts_ms.to_u32() }
+    let data = Vec.new()
+    data.push_byte(0xAF)
+    data.push_byte(0x01)
+    data.push_bytes(raw)
+    m.tags.push_bytes(flv_tag(8, ts, data))
+    if ts > m.last_ts_ms { m.last_ts_ms = ts }
+}
+
+priv fn amf_str(mut v: Vec<u8>, s: str) {
+    v.push_byte(0x02)
+    v.push_u16_be(s.len().to_u16())
+    v.push_str(s)
+}
+
+priv fn amf_num(mut v: Vec<u8>, x: f64) {
+    v.push_byte(0x00)
+    v.push_u64_be(x.to_bits())
+}
+
+priv fn amf_bool(mut v: Vec<u8>, b: bool) {
+    v.push_byte(0x01)
+    v.push_byte(if b { 1 } else { 0 })
+}
+
+priv fn amf_key(mut v: Vec<u8>, k: str) {
+    v.push_u16_be(k.len().to_u16())
+    v.push_str(k)
+}
+
+priv fn flv_metadata(m: FlvMuxer) -> Vec<u8> {
+    let body = Vec.new()
+    amf_str(mut body, "onMetaData")
+    body.push_byte(0x08)
+    let count: u32 = if m.has_audio { 10 } else { 6 }
+    body.push_u32_be(count)
+    amf_key(mut body, "width")
+    amf_num(mut body, m.width.to_f64())
+    amf_key(mut body, "height")
+    amf_num(mut body, m.height.to_f64())
+    amf_key(mut body, "framerate")
+    amf_num(mut body, m.fps_num.to_f64() / m.fps_den.to_f64())
+    amf_key(mut body, "videocodecid")
+    amf_num(mut body, 7.0)
+    amf_key(mut body, "duration")
+    amf_num(mut body, m.last_ts_ms.to_f64() / 1000.0)
+    amf_key(mut body, "metadatacreator")
+    amf_str(mut body, "BloodOBS")
+    if m.has_audio {
+        amf_key(mut body, "audiocodecid")
+        amf_num(mut body, 10.0)
+        amf_key(mut body, "audiosamplerate")
+        amf_num(mut body, m.audio_sample_rate.to_f64())
+        amf_key(mut body, "stereo")
+        amf_bool(mut body, m.audio_channels >= 2)
+        amf_key(mut body, "audiosamplesize")
+        amf_num(mut body, 16.0)
+    }
+    body.push_byte(0)
+    body.push_byte(0)
+    body.push_byte(9)
+    flv_tag(18, 0, body)
+}
+
+/// Assemble the complete FLV file.
+pub fn FlvMuxer.finish(m: FlvMuxer) -> Vec<u8> {
+    let out = Vec.new()
+    out.push_str("FLV")
+    out.push_byte(1)
+    let flags: u8 = (if m.has_video { 1u8 } else { 0u8 }) | (if m.has_audio { 4u8 } else { 0u8 })
+    out.push_byte(flags)
+    out.push_u32_be(9)
+    out.push_u32_be(0)
+    out.push_bytes(flv_metadata(m))
+    out.push_bytes(m.config_tags)
+    out.push_bytes(m.tags)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// MP4 / MOV (H.264/AVC video + PCM 16-bit audio)
+// ---------------------------------------------------------------------------
+
+pub struct Mp4Sample {
+    pub data: Vec<u8> = Vec.new()
+    pub duration: u32 = 0
+    pub keyframe: bool = false
+}
+
+pub struct Mp4Muxer {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub fps_num: u32 = 30
+    pub fps_den: u32 = 1
+    pub sps: Vec<u8> = Vec.new()
+    pub pps: Vec<u8> = Vec.new()
+    pub has_avc: bool = false
+    pub video_samples: Vec<Mp4Sample> = Vec.new()
+    pub audio_samples: Vec<Mp4Sample> = Vec.new()
+    pub has_audio: bool = false
+    pub audio_sample_rate: u32 = 48000
+    pub audio_channels: u32 = 2
+    pub brand: str = "isom"
+}
+
+pub fn Mp4Muxer.new(width: u32, height: u32, fps_num: u32, fps_den: u32) -> Mp4Muxer {
+    Mp4Muxer { width, height, fps_num, fps_den }
+}
+
+pub fn Mp4Muxer.set_avc(mut m: Mp4Muxer, sps: Vec<u8>, pps: Vec<u8>) {
+    m.sps = sps.clone()
+    m.pps = pps.clone()
+    m.has_avc = true
+}
+
+/// Push one AVCC-formatted H.264 sample; duration is one frame (fps_den / fps_num s).
+pub fn Mp4Muxer.push_video(mut m: Mp4Muxer, avcc: Vec<u8>, keyframe: bool) {
+    m.video_samples.push(Mp4Sample { data: avcc.clone(), duration: m.fps_den, keyframe })
+}
+
+pub fn Mp4Muxer.set_audio_pcm16(mut m: Mp4Muxer, sample_rate: u32, channels: u32) {
+    m.has_audio = true
+    m.audio_sample_rate = sample_rate
+    m.audio_channels = channels
+}
+
+/// Push interleaved PCM16 bytes for `frames` sample frames.
+pub fn Mp4Muxer.push_audio_pcm16(mut m: Mp4Muxer, bytes: Vec<u8>, frames: u32) {
+    m.audio_samples.push(Mp4Sample { data: bytes.clone(), duration: frames, keyframe: true })
+}
+
+priv fn mp4_box(kind: str, payload: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    out.push_u32_be((8 + payload.len()).to_u32())
+    out.push_str(kind)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn mp4_full(kind: str, version: u8, flags: u32, payload: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    out.push_byte(version)
+    out.push_byte(((flags >> 16) & 0xff).to_u8())
+    out.push_byte(((flags >> 8) & 0xff).to_u8())
+    out.push_byte((flags & 0xff).to_u8())
+    out.push_bytes(payload)
+    mp4_box(kind, out)
+}
+
+priv fn push_matrix(mut v: Vec<u8>) {
+    v.push_u32_be(0x00010000)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0x00010000)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0)
+    v.push_u32_be(0x40000000)
+}
+
+priv fn mp4_ftyp(brand: str) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_str(brand)
+    p.push_u32_be(0x200)
+    p.push_str(brand)
+    if brand == "isom" {
+        p.push_str("iso2")
+        p.push_str("avc1")
+        p.push_str("mp41")
+    }
+    mp4_box("ftyp", p)
+}
+
+priv fn mp4_mvhd(duration_ms: u32, next_track: u32) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_u32_be(1000)
+    p.push_u32_be(duration_ms)
+    p.push_u32_be(0x00010000)
+    p.push_u16_be(0x0100)
+    p.push_u16_be(0)
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    push_matrix(mut p)
+    for _ in 0..6u64 { p.push_u32_be(0) }
+    p.push_u32_be(next_track)
+    mp4_full("mvhd", 0, 0, p)
+}
+
+priv fn mp4_tkhd(track_id: u32, duration_ms: u32, is_audio: bool, width: u32, height: u32) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_u32_be(track_id)
+    p.push_u32_be(0)
+    p.push_u32_be(duration_ms)
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_u16_be(0)
+    p.push_u16_be(0)
+    p.push_u16_be(if is_audio { 0x0100 } else { 0 })
+    p.push_u16_be(0)
+    push_matrix(mut p)
+    p.push_u32_be(if is_audio { 0 } else { width << 16 })
+    p.push_u32_be(if is_audio { 0 } else { height << 16 })
+    mp4_full("tkhd", 0, 3, p)
+}
+
+priv fn mp4_mdhd(timescale: u32, duration: u32) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_u32_be(timescale)
+    p.push_u32_be(duration)
+    p.push_u16_be(0x55C4)
+    p.push_u16_be(0)
+    mp4_full("mdhd", 0, 0, p)
+}
+
+priv fn mp4_hdlr(handler: str, name: str) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_u32_be(0)
+    p.push_str(handler)
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_str(name)
+    p.push_byte(0)
+    mp4_full("hdlr", 0, 0, p)
+}
+
+priv fn mp4_dinf() -> Vec<u8> {
+    let url = mp4_full("url ", 0, 1, Vec.new())
+    let dref_p = Vec.new()
+    dref_p.push_u32_be(1)
+    dref_p.push_bytes(url)
+    let dref = mp4_full("dref", 0, 0, dref_p)
+    mp4_box("dinf", dref)
+}
+
+priv fn mp4_stts(samples: Vec<Mp4Sample>) -> Vec<u8> {
+    let counts: Vec<u32> = Vec.new()
+    let deltas: Vec<u32> = Vec.new()
+    for s in samples {
+        let n = counts.len()
+        if n > 0 && deltas[n - 1] == s.duration {
+            counts[n - 1] = counts[n - 1] + 1
+        } else {
+            counts.push(1u32)
+            deltas.push(s.duration)
+        }
+    }
+    let p = Vec.new()
+    p.push_u32_be(counts.len().to_u32())
+    for i in 0..counts.len() {
+        p.push_u32_be(counts[i])
+        p.push_u32_be(deltas[i])
+    }
+    mp4_full("stts", 0, 0, p)
+}
+
+priv fn mp4_stss(samples: Vec<Mp4Sample>) -> Vec<u8> {
+    let keys = Vec.new()
+    for i in 0..samples.len() {
+        if samples[i].keyframe { keys.push((i + 1).to_u32()) }
+    }
+    let p = Vec.new()
+    p.push_u32_be(keys.len().to_u32())
+    for k in keys { p.push_u32_be(k) }
+    mp4_full("stss", 0, 0, p)
+}
+
+priv fn mp4_stsc(sample_count: u32) -> Vec<u8> {
+    let p = Vec.new()
+    if sample_count == 0 {
+        p.push_u32_be(0)
+    } else {
+        p.push_u32_be(1)
+        p.push_u32_be(1)
+        p.push_u32_be(sample_count)
+        p.push_u32_be(1)
+    }
+    mp4_full("stsc", 0, 0, p)
+}
+
+priv fn mp4_stsz(samples: Vec<Mp4Sample>) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_u32_be(0)
+    p.push_u32_be(samples.len().to_u32())
+    for s in samples { p.push_u32_be(s.data.len().to_u32()) }
+    mp4_full("stsz", 0, 0, p)
+}
+
+priv fn mp4_stco(offset: u32) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_u32_be(1)
+    p.push_u32_be(offset)
+    mp4_full("stco", 0, 0, p)
+}
+
+priv fn mp4_avc1(w: u32, h: u32, sps: Vec<u8>, pps: Vec<u8>) -> Vec<u8> {
+    let p = Vec.new()
+    for _ in 0..6u64 { p.push_byte(0) }
+    p.push_u16_be(1)
+    p.push_u16_be(0)
+    p.push_u16_be(0)
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_u32_be(0)
+    p.push_u16_be(w.to_u16())
+    p.push_u16_be(h.to_u16())
+    p.push_u32_be(0x00480000)
+    p.push_u32_be(0x00480000)
+    p.push_u32_be(0)
+    p.push_u16_be(1)
+    p.push_byte(0)
+    for _ in 0..31u64 { p.push_byte(0) }
+    p.push_u16_be(0x0018)
+    p.push_u16_be(0xFFFF)
+    p.push_bytes(mp4_box("avcC", h264_avc_config(sps, pps)))
+    mp4_box("avc1", p)
+}
+
+priv fn mp4_sowt(channels: u32, sample_rate: u32) -> Vec<u8> {
+    let p = Vec.new()
+    for _ in 0..6u64 { p.push_byte(0) }
+    p.push_u16_be(1)
+    p.push_u16_be(0)
+    p.push_u16_be(0)
+    p.push_u32_be(0)
+    p.push_u16_be(channels.to_u16())
+    p.push_u16_be(16)
+    p.push_u16_be(0)
+    p.push_u16_be(0)
+    p.push_u32_be(sample_rate << 16)
+    mp4_box("sowt", p)
+}
+
+priv fn mp4_stbl_video(w: u32, h: u32, sps: Vec<u8>, pps: Vec<u8>, samples: Vec<Mp4Sample>, offset: u32) -> Vec<u8> {
+    let p = Vec.new()
+    let stsd_p = Vec.new()
+    stsd_p.push_u32_be(1)
+    stsd_p.push_bytes(mp4_avc1(w, h, sps, pps))
+    p.push_bytes(mp4_full("stsd", 0, 0, stsd_p))
+    p.push_bytes(mp4_stts(samples))
+    p.push_bytes(mp4_stss(samples))
+    p.push_bytes(mp4_stsc(samples.len().to_u32()))
+    p.push_bytes(mp4_stsz(samples))
+    p.push_bytes(mp4_stco(offset))
+    mp4_box("stbl", p)
+}
+
+priv fn mp4_stbl_audio(channels: u32, sample_rate: u32, samples: Vec<Mp4Sample>, offset: u32) -> Vec<u8> {
+    let p = Vec.new()
+    let stsd_p = Vec.new()
+    stsd_p.push_u32_be(1)
+    stsd_p.push_bytes(mp4_sowt(channels, sample_rate))
+    p.push_bytes(mp4_full("stsd", 0, 0, stsd_p))
+    p.push_bytes(mp4_stts(samples))
+    p.push_bytes(mp4_stsc(samples.len().to_u32()))
+    p.push_bytes(mp4_stsz(samples))
+    p.push_bytes(mp4_stco(offset))
+    mp4_box("stbl", p)
+}
+
+/// Assemble the complete MP4/MOV file (ftyp + mdat + moov).
+pub fn Mp4Muxer.finish(m: Mp4Muxer) -> Vec<u8> {
+    let ftyp = mp4_ftyp(m.brand)
+    let v_total: u64 = 0
+    for s in m.video_samples { v_total += s.data.len() }
+    let a_total: u64 = 0
+    for s in m.audio_samples { a_total += s.data.len() }
+    let video_offset = (ftyp.len() + 8).to_u32()
+    let audio_offset = (ftyp.len() + 8 + v_total).to_u32()
+    let video_ms: u32 = if m.fps_num > 0 {
+        (m.video_samples.len() * m.fps_den.to_u64() * 1000 / m.fps_num.to_u64()).to_u32()
+    } else { 0 }
+    let audio_frames: u64 = 0
+    for s in m.audio_samples { audio_frames += s.duration.to_u64() }
+    let audio_ms: u32 = if m.audio_sample_rate > 0 {
+        (audio_frames * 1000 / m.audio_sample_rate.to_u64()).to_u32()
+    } else { 0 }
+    let movie_ms = if video_ms > audio_ms { video_ms } else { audio_ms }
+    let has_audio = m.has_audio && m.audio_samples.len() > 0
+
+    let moov_body = Vec.new()
+    moov_body.push_bytes(mp4_mvhd(movie_ms, if has_audio { 3 } else { 2 }))
+    if m.video_samples.len() > 0 {
+        let trak_p = Vec.new()
+        trak_p.push_bytes(mp4_tkhd(1, video_ms, false, m.width, m.height))
+        let mdia_p = Vec.new()
+        let v_dur = (m.video_samples.len() * m.fps_den.to_u64()).to_u32()
+        mdia_p.push_bytes(mp4_mdhd(m.fps_num, v_dur))
+        mdia_p.push_bytes(mp4_hdlr("vide", "VideoHandler"))
+        let minf_p = Vec.new()
+        let vmhd_p = Vec.new()
+        vmhd_p.push_u16_be(0)
+        vmhd_p.push_u16_be(0)
+        vmhd_p.push_u16_be(0)
+        vmhd_p.push_u16_be(0)
+        minf_p.push_bytes(mp4_full("vmhd", 0, 1, vmhd_p))
+        minf_p.push_bytes(mp4_dinf())
+        minf_p.push_bytes(mp4_stbl_video(m.width, m.height, m.sps, m.pps, m.video_samples, video_offset))
+        mdia_p.push_bytes(mp4_box("minf", minf_p))
+        trak_p.push_bytes(mp4_box("mdia", mdia_p))
+        moov_body.push_bytes(mp4_box("trak", trak_p))
+    }
+    if has_audio {
+        let trak_p = Vec.new()
+        trak_p.push_bytes(mp4_tkhd(2, audio_ms, true, 0, 0))
+        let mdia_p = Vec.new()
+        mdia_p.push_bytes(mp4_mdhd(m.audio_sample_rate, audio_frames.to_u32()))
+        mdia_p.push_bytes(mp4_hdlr("soun", "SoundHandler"))
+        let minf_p = Vec.new()
+        let smhd_p = Vec.new()
+        smhd_p.push_u16_be(0)
+        smhd_p.push_u16_be(0)
+        minf_p.push_bytes(mp4_full("smhd", 0, 0, smhd_p))
+        minf_p.push_bytes(mp4_dinf())
+        minf_p.push_bytes(mp4_stbl_audio(m.audio_channels, m.audio_sample_rate, m.audio_samples, audio_offset))
+        mdia_p.push_bytes(mp4_box("minf", minf_p))
+        trak_p.push_bytes(mp4_box("mdia", mdia_p))
+        moov_body.push_bytes(mp4_box("trak", trak_p))
+    }
+    let moov = mp4_box("moov", moov_body)
+
+    let out = Vec.new()
+    out.push_bytes(ftyp)
+    out.push_u32_be((8 + v_total + a_total).to_u32())
+    out.push_str("mdat")
+    for s in m.video_samples { out.push_bytes(s.data) }
+    for s in m.audio_samples { out.push_bytes(s.data) }
+    out.push_bytes(moov)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// PNG sequence output
+// ---------------------------------------------------------------------------
+
+pub struct PngSequenceWriter {
+    pub dir: str = ""
+    pub prefix: str = "frame"
+    pub index: u64 = 0
+    pub written: u64 = 0
+}
+
+pub fn PngSequenceWriter.new(dir: str, prefix: str) -> PngSequenceWriter {
+    PngSequenceWriter { dir: dir.clone(), prefix: prefix.clone() }
+}
+
+/// Write one PNG file into the output directory (frame_000001.png, ...).
+pub fn PngSequenceWriter.push_frame(mut w: PngSequenceWriter, frame: Frame) -> bool needs { std.sys.Fs } {
+    w.index += 1
+    let num = format_index(w.index)
+    let path = "${w.dir}/${w.prefix}_${num}.png"
+    if save_png_frame(path, frame) {
+        w.written += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn format_index(n: u64) -> str {
+    let s = std.text.show(n)
+    let out = ""
+    let pad = 6 - s.len().to_i32()
+    let i = 0
+    while i < pad {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "wav encode and decode round trip" {
+    let tone = AudioBuffer.tone(48000, .Stereo, 480, 440.0, 0.5, .Sine, 0.0)
+    let wav = wav_encode_pcm16(tone)
+    assert wav.len() == 44 + 480 * 4
+    assert bytes_contains_ascii(wav, "RIFF") && bytes_contains_ascii(wav, "WAVE")
+    assert read_u32_le(wav, 24) == 48000
+    assert read_u16_le(wav, 22) == 2
+    let back = wav_decode(wav) ?? AudioBuffer.new(48000, .Mono, 0)
+    assert back.sample_rate == 48000 && back.frames == 480 && back.data.len() == 2
+    assert (back.data[0][10] - tone.data[0][10]).abs() < 0.001
+    assert (back.data[1][100] - tone.data[1][100]).abs() < 0.001
+
+    let fwav = wav_encode_f32(tone)
+    let fback = wav_decode(fwav) ?? AudioBuffer.new(48000, .Mono, 0)
+    assert fback.frames == 480
+    assert (fback.data[0][10] - tone.data[0][10]).abs() < 0.0001
+    assert wav_decode(Vec.filled<u8>(4, 0)) is .None
+}
+
+test "y4m writer header and frames" {
+    let w = Y4mWriter.new(8, 4, 30, 1)
+    let f = Frame.filled(8, 4, 200, 100, 50, 255)
+    w.push_frame(f)
+    w.push_frame(f)
+    let out = w.finish()
+    assert w.frames == 2
+    assert bytes_contains_ascii(out, "YUV4MPEG2 W8 H4 F30:1 Ip A0:0 C420jpeg\n")
+    let header_len = 39
+    let frame_len = 6 + 8 * 4 + 4 * 2 + 4 * 2
+    assert out.len() == header_len + frame_len * 2
+    assert bytes_contains_ascii(out, "FRAME\n")
+}
+
+test "avi writer structure" {
+    let w = AviWriter.new(4, 2, 30, 1)
+    w.enable_audio(48000, 2)
+    let f = Frame.filled(4, 2, 10, 20, 30, 255)
+    w.push_frame(f)
+    w.push_frame(f)
+    w.push_audio_pcm16(Vec.filled<u8>(8, 0))
+    let out = w.finish()
+    assert w.video_frames == 2 && w.audio_frames == 2
+    assert read_u32_le(out, 0) == 0x46464952
+    assert read_u32_le(out, 8) == 0x20495641
+    assert bytes_contains_ascii(out, "hdrl")
+    assert bytes_contains_ascii(out, "movi")
+    assert bytes_contains_ascii(out, "idx1")
+    assert bytes_contains_ascii(out, "vids")
+    assert bytes_contains_ascii(out, "auds")
+    assert bytes_contains_ascii(out, "00db")
+    assert bytes_contains_ascii(out, "01wb")
+    let idx_at = find_ascii(out, "idx1") ?? 0
+    let entries = read_u32_le(out, idx_at + 4) / 16
+    assert entries == 3
+    let riff_size = read_u32_le(out, 4).to_u64()
+    assert riff_size + 8 == out.len()
+}
+
+test "flv muxer header, metadata and tags" {
+    let m = FlvMuxer.new(16, 8, 30, 1)
+    let sps = h264_sps(16, 8)
+    let pps = h264_pps()
+    m.set_avc(sps, pps)
+    m.push_video(Vec.filled<u8>(12, 0xAB), 0, true)
+    m.push_video(Vec.filled<u8>(12, 0xCD), 33, true)
+    let out = m.finish()
+    assert m.frame_count == 2
+    assert out[0] == 'F' && out[1] == 'L' && out[2] == 'V'
+    assert out[3] == 1 && out[4] == 1
+    assert read_u32_be(out, 5) == 9
+    assert bytes_contains_ascii(out, "onMetaData")
+    assert bytes_contains_ascii(out, "BloodOBS")
+    // Header (9) + prev tag size (4) + metadata tag + config tag + 2 video tags.
+    let meta_size = read_u32_be(out, 13 + 1) * 0 + 0
+    let _ = meta_size
+    // Parse tags after the first PreviousTagSize.
+    let at: u64 = 13
+    let kinds: Vec<u8> = Vec.new()
+    while at + 11 <= out.len() {
+        let tag_type = out[at]
+        let size = (out[at + 1].to_u64() << 16) | (out[at + 2].to_u64() << 8) | out[at + 3].to_u64()
+        kinds.push(tag_type)
+        at = at + 11 + size + 4
+    }
+    assert kinds.len() == 4
+    assert kinds[0] == 18 && kinds[1] == 9 && kinds[2] == 9 && kinds[3] == 9
+    assert at == out.len()
+}
+
+test "mp4 muxer structure with video and audio" {
+    let m = Mp4Muxer.new(16, 8, 30, 1)
+    let enc = h264_encode_frame(Frame.filled(16, 8, 200, 10, 10, 255), .Cs709, .Partial)
+    m.set_avc(enc.sps, enc.pps)
+    m.push_video(h264_avcc_packet([enc.idr.clone()].to_vec()), true)
+    m.push_video(h264_avcc_packet([enc.idr.clone()].to_vec()), true)
+    m.set_audio_pcm16(48000, 2)
+    m.push_audio_pcm16(Vec.filled<u8>(1600, 0), 400)
+    m.push_audio_pcm16(Vec.filled<u8>(1600, 0), 400)
+    let out = m.finish()
+    assert bytes_contains_ascii(out, "ftyp")
+    assert bytes_contains_ascii(out, "mdat")
+    assert bytes_contains_ascii(out, "moov")
+    assert bytes_contains_ascii(out, "avc1")
+    assert bytes_contains_ascii(out, "avcC")
+    assert bytes_contains_ascii(out, "sowt")
+    assert bytes_contains_ascii(out, "VideoHandler")
+    assert bytes_contains_ascii(out, "SoundHandler")
+    // First box is ftyp; mdat size covers video+audio sample bytes.
+    let ftyp_size = read_u32_be(out, 0).to_u64()
+    assert ftyp_size > 8
+    assert bytes_contains_ascii(out[ftyp_size + 4..ftyp_size + 8].to_vec(), "mdat")
+    let mdat_size = read_u32_be(out, ftyp_size).to_u64()
+    assert mdat_size == 8 + (enc.idr.len() + 4) * 2 + 3200
+    let moov_size = read_u32_be(out, ftyp_size + mdat_size).to_u64()
+    assert ftyp_size + mdat_size + moov_size == out.len()
+}

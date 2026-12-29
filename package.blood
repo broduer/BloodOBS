@@ -1,0 +1,6 @@
+Package {
+    name: "bloodobs"
+    version: "0.1.0"
+    entry: "bloodobs.app.main"
+    deps: [Dep { name: "image", source: .Blood }, Dep { name: "color", source: .Blood }, Dep { name: "math", source: .Blood }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }]
+}

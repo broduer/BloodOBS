@@ -1,0 +1,927 @@
+/// Scene transitions (libobs/obs-transition.c + plugins/obs-transitions):
+/// cut, fade, fade-to-color, swipe, slide, luma wipe and stinger.
+namespace obs
+
+@derive(Copy, Eq, Show)
+pub enum TransitionKind {
+    Cut
+    Fade
+    FadeToColor
+    Swipe
+    Slide
+    Stinger
+    Wipe
+}
+
+/// A transition instance (obs_source_t of type OBS_SOURCE_TYPE_TRANSITION).
+/// `mix` is the transition progress: 0 = source A (from), 1 = source B (to).
+pub struct Transition {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub transition_type: str = ""
+    pub kind: TransitionKind = .Cut
+    pub settings: Data = Data.new()
+    pub active: bool = false
+    pub mix: f32 = 1.0
+    pub duration_ms: u32 = 300
+    pub elapsed_ms: f32 = 0.0
+    pub stinger_frames: Vec<Frame> = Vec.new()
+    pub stinger_fps: f32 = 30.0
+    pub wipe_luma: Option<Frame> = .None
+}
+
+pub fn transition_kind_for(transition_type: str) -> TransitionKind {
+    match transition_type {
+        "cut_transition" => .Cut,
+        "fade_transition" => .Fade,
+        "fade_to_color_transition" => .FadeToColor,
+        "swipe_transition" => .Swipe,
+        "slide_transition" => .Slide,
+        "obs_stinger_transition" => .Stinger,
+        "wipe_transition" => .Wipe,
+        _ => .Cut,
+    }
+}
+
+pub fn transition_display_name(transition_type: str) -> str {
+    match transition_type {
+        "cut_transition" => "Cut",
+        "fade_transition" => "Fade",
+        "fade_to_color_transition" => "Fade to Color",
+        "swipe_transition" => "Swipe",
+        "slide_transition" => "Slide",
+        "obs_stinger_transition" => "Stinger",
+        "wipe_transition" => "Wipe",
+        _ => "Transition",
+    }
+}
+
+/// Default settings for a transition type (plugins/obs-transitions defaults).
+pub fn transition_defaults(transition_type: str) -> Data {
+    let d = Data.new()
+    match transition_type {
+        "cut_transition" => {},
+        "fade_transition" => {
+            d.set_int("duration", 300)
+        },
+        "fade_to_color_transition" => {
+            d.set_int("color", 0xFF000000)
+            d.set_int("switch_point", 50)
+            d.set_int("duration", 300)
+        },
+        "swipe_transition" => {
+            d.set_string("direction", "left")
+            d.set_bool("swipe_in", false)
+            d.set_int("duration", 300)
+        },
+        "slide_transition" => {
+            d.set_string("direction", "left")
+            d.set_int("duration", 300)
+        },
+        "obs_stinger_transition" => {
+            d.set_string("path", "")
+            d.set_int("transition_point", 0)
+            d.set_string("tp_type", "time")
+            d.set_bool("hw_decode", true)
+            d.set_bool("preload", false)
+            d.set_bool("track_matte_enabled", false)
+            d.set_int("track_matte_layout", 0)
+            d.set_string("track_matte_path", "")
+            d.set_bool("invert_matte", false)
+            d.set_bool("enable_monitoring", false)
+            d.set_int("audio_fade_style", 0)
+            d.set_double("stinger_fps", 30.0)
+        },
+        "wipe_transition" => {
+            d.set_string("luma_image", "linear-h.png")
+            d.set_bool("luma_invert", false)
+            d.set_double("luma_softness", 0.03)
+            d.set_int("duration", 300)
+        },
+        _ => {},
+    }
+    d
+}
+
+pub fn make_transition(id: u64, name: str, transition_type: str, settings: Data) -> Transition {
+    let merged = transition_defaults(transition_type).with(settings)
+    let kind = transition_kind_for(transition_type)
+    let dur = merged.get_int("duration")
+    let dur_ms: u32 = if dur > 0 { dur.to_u32() } else { 300 }
+    Transition {
+        id,
+        name: name.clone(),
+        transition_type: transition_type.clone(),
+        kind,
+        settings: merged,
+        duration_ms: dur_ms,
+    }
+}
+
+pub fn Transition.set_settings(mut tr: Transition, settings: Data) {
+    let merged = transition_defaults(tr.transition_type).with(settings)
+    tr.settings = merged
+    tr.kind = transition_kind_for(tr.transition_type)
+    let dur = tr.settings.get_int("duration")
+    if dur > 0 { tr.duration_ms = dur.to_u32() }
+}
+
+pub fn Transition.duration(tr: Transition) -> u32 {
+    if tr.duration_ms == 0 { 300 } else { tr.duration_ms }
+}
+
+pub fn Transition.is_active(tr: Transition) -> bool { tr.active }
+
+/// Load external assets for a transition (stinger frame sequences, custom wipes).
+pub fn prepare_transition(mut tr: Transition) needs { std.sys.Fs } {
+    match tr.kind {
+        .Stinger => {
+            tr.stinger_frames.clear()
+            let fps = tr.settings.get_double("stinger_fps").to_f32()
+            if fps > 0.0 { tr.stinger_fps = fps }
+            let path = tr.settings.get_string("path")
+            if path.len() > 0 {
+                if path_is_dir(path) {
+                    load_stinger_dir(mut tr, path)
+                } else {
+                    match load_image_frame(path) {
+                        .Some(f) => tr.stinger_frames.push(f),
+                        .None => {},
+                    }
+                }
+            }
+            let n = tr.stinger_frames.len()
+            if n > 0 {
+                let ms = (n.to_f32() * 1000.0 / tr.stinger_fps).round().to_u32() + 250
+                tr.duration_ms = ms
+            }
+        },
+        .Wipe => {
+            let name = tr.settings.get_string("luma_image")
+            if name.len() > 0 && !wipe_is_builtin(name) {
+                tr.wipe_luma = load_image_frame(name)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .Dir
+}
+
+priv fn load_stinger_dir(mut tr: Transition, dir: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    let names = Vec.new()
+    for e in entries {
+        if e.kind == .File && is_image_name(e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let p = "${dir}/${name}"
+        match load_image_frame(p) {
+            .Some(f) => tr.stinger_frames.push(f),
+            .None => {},
+        }
+    }
+}
+
+priv fn is_image_name(name: str) -> bool {
+    let l = name.lower()
+    l.ends_with(".png") || l.ends_with(".bmp") || l.ends_with(".jpg") || l.ends_with(".jpeg")
+}
+
+pub fn Transition.start(mut tr: Transition, duration_ms: u32) {
+    if tr.kind == .Cut {
+        tr.active = false
+        tr.mix = 1.0
+        tr.elapsed_ms = 0.0
+        return
+    }
+    tr.active = true
+    tr.mix = 0.0
+    tr.elapsed_ms = 0.0
+    if duration_ms > 0 { tr.duration_ms = duration_ms }
+}
+
+pub fn Transition.set_mix(mut tr: Transition, mix: f32) {
+    tr.mix = mix.clamp(0.0, 1.0)
+    if tr.mix >= 1.0 || tr.mix <= 0.0 {
+        tr.active = false
+    } else {
+        tr.active = true
+    }
+}
+
+pub fn Transition.stop(mut tr: Transition) {
+    tr.active = false
+    tr.mix = 1.0
+    tr.elapsed_ms = 0.0
+}
+
+/// Advance the transition by `dt_ms`; returns true while still transitioning.
+pub fn Transition.update(mut tr: Transition, dt_ms: f32) -> bool {
+    if !tr.active { return false }
+    tr.elapsed_ms += dt_ms
+    let dur = tr.duration_ms.to_f32()
+    if dur <= 0.0 || tr.elapsed_ms >= dur {
+        tr.mix = 1.0
+        tr.active = false
+        tr.elapsed_ms = dur
+        return false
+    }
+    tr.mix = (tr.elapsed_ms / dur).clamp(0.0, 1.0)
+    true
+}
+
+/// Cubic ease in/out used by the swipe, slide and stinger transitions.
+pub fn cubic_ease_in_out(t: f32) -> f32 {
+    if t < 0.5 { 4.0 * t * t * t }
+    else {
+        let temp = 2.0 * t - 2.0
+        (t - 1.0) * temp * temp + 1.0
+    }
+}
+
+pub fn Transition.transition_point_fraction(tr: Transition) -> f32 {
+    let n = tr.stinger_frames.len()
+    let tp = tr.settings.get_int("transition_point")
+    let tp_type = tr.settings.get_string("tp_type")
+    let frac: f32 = 0.0
+    if tp_type == "frame" && n > 0 {
+        frac = tp.to_f32() / n.to_f32()
+    } else {
+        let dur = tr.duration_ms.to_f32()
+        if dur > 0.0 { frac = tp.to_f32() / dur }
+    }
+    if frac > 0.999 { 0.999 } else if frac < 0.001 { 0.001 } else { frac }
+}
+
+// ---------------------------------------------------------------------------
+// Video rendering
+// ---------------------------------------------------------------------------
+
+priv fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (a.to_f32() + (b.to_f32() - a.to_f32()) * t).clamp(0.0, 255.0).round().to_u8()
+}
+
+priv fn lerp_rgba(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), t: f32) -> (f32, f32, f32, f32) {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t)
+}
+
+/// Bilinear sample of a frame at normalized coordinates (0..1).
+priv fn sample_frame(f: Frame, u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let w = f.width.to_i32()
+    let h = f.height.to_i32()
+    if w <= 0 || h <= 0 { return (0.0, 0.0, 0.0, 0.0) }
+    let fx = (u * w.to_f32() - 0.5).clamp(0.0, (w - 1).to_f32())
+    let fy = (v * h.to_f32() - 0.5).clamp(0.0, (h - 1).to_f32())
+    let x0 = fx.floor().to_i32()
+    let y0 = fy.floor().to_i32()
+    let x1 = if x0 + 1 >= w { w - 1 } else { x0 + 1 }
+    let y1 = if y0 + 1 >= h { h - 1 } else { y0 + 1 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let p00 = f.get_pixel(x0, y0)
+    let p10 = f.get_pixel(x1, y0)
+    let p01 = f.get_pixel(x0, y1)
+    let p11 = f.get_pixel(x1, y1)
+    let top_r = p00.0.to_f32() + (p10.0.to_f32() - p00.0.to_f32()) * tx
+    let top_g = p00.1.to_f32() + (p10.1.to_f32() - p00.1.to_f32()) * tx
+    let top_b = p00.2.to_f32() + (p10.2.to_f32() - p00.2.to_f32()) * tx
+    let top_a = p00.3.to_f32() + (p10.3.to_f32() - p00.3.to_f32()) * tx
+    let bot_r = p01.0.to_f32() + (p11.0.to_f32() - p01.0.to_f32()) * tx
+    let bot_g = p01.1.to_f32() + (p11.1.to_f32() - p01.1.to_f32()) * tx
+    let bot_b = p01.2.to_f32() + (p11.2.to_f32() - p01.2.to_f32()) * tx
+    let bot_a = p01.3.to_f32() + (p11.3.to_f32() - p01.3.to_f32()) * tx
+    (
+        top_r + (bot_r - top_r) * ty,
+        top_g + (bot_g - top_g) * ty,
+        top_b + (bot_b - top_b) * ty,
+        top_a + (bot_a - top_a) * ty,
+    )
+}
+
+priv fn set_pixel_f32(mut f: Frame, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
+    f.set_pixel(x, y,
+        r.clamp(0.0, 255.0).round().to_u8(),
+        g.clamp(0.0, 255.0).round().to_u8(),
+        b.clamp(0.0, 255.0).round().to_u8(),
+        a.clamp(0.0, 255.0).round().to_u8())
+}
+
+/// Procedural luma wipe pattern for OBS's built-in wipe names.
+pub fn wipe_luma_procedural(name: str, u: f32, v: f32) -> f32 {
+    let n = name.lower()
+    if n == "linear-h.png" { return u }
+    if n == "linear-v.png" { return v }
+    if n == "linear-topleft.png" { return (u + v) * 0.5 }
+    if n == "linear-topright.png" { return ((1.0 - u) + v) * 0.5 }
+    if n == "circular.png" || n == "iris.png" {
+        let dx = u - 0.5
+        let dy = v - 0.5
+        return ((dx * dx + dy * dy).sqrt() / 0.70710678).clamp(0.0, 1.0)
+    }
+    if n == "box-topleft.png" { return u.max(v) }
+    if n == "box-topright.png" { return (1.0 - u).max(v) }
+    if n == "box-botleft.png" { return u.max(1.0 - v) }
+    if n == "box-botright.png" { return (1.0 - u).max(1.0 - v) }
+    if n == "barndoor-h.png" { return ((u - 0.5).abs() * 2.0).clamp(0.0, 1.0) }
+    if n == "barndoor-v.png" { return ((v - 0.5).abs() * 2.0).clamp(0.0, 1.0) }
+    if n == "barndoor-topleft.png" { return ((u - 0.5).abs().max((v - 0.5).abs()) * 2.0).clamp(0.0, 1.0) }
+    if n == "barndoor-botleft.png" { return ((u - 0.5).abs().max((v - 0.5).abs()) * 2.0).clamp(0.0, 1.0) }
+    if n == "square.png" {
+        let d = u.max(v).min((1.0 - u).max(1.0 - v))
+        return (d * 2.0).clamp(0.0, 1.0)
+    }
+    if n == "checkerboard-small.png" {
+        let cx = (u * 8.0).floor().to_i32()
+        let cy = (v * 8.0).floor().to_i32()
+        return if ((cx + cy) % 2) == 0 { 0.0 } else { 1.0 }
+    }
+    if n == "strips-h.png" || n == "stripes.png" {
+        let band = ((u * 6.0) % 1.0)
+        return if band < 0.5 { band * 2.0 } else { (1.0 - band) * 2.0 }
+    }
+    if n == "strips-v.png" {
+        let band = ((v * 6.0) % 1.0)
+        return if band < 0.5 { band * 2.0 } else { (1.0 - band) * 2.0 }
+    }
+    if n == "zigzag-h.png" || n == "parallel-zigzag-h.png" {
+        let phase = ((u * 6.0) % 2.0)
+        let tri = if phase < 1.0 { phase } else { 2.0 - phase }
+        return ((tri + v * 0.5) % 1.0)
+    }
+    if n == "zigzag-v.png" || n == "parallel-zigzag-v.png" {
+        let phase = ((v * 6.0) % 2.0)
+        let tri = if phase < 1.0 { phase } else { 2.0 - phase }
+        return ((tri + u * 0.5) % 1.0)
+    }
+    if n == "clock.png" {
+        let dx = u - 0.5
+        let dy = v - 0.5
+        let ang = dy.atan2(dx) / 6.2831853 + 0.5
+        let rad = ((dx * dx + dy * dy).sqrt() / 0.70710678).clamp(0.0, 1.0)
+        return (ang * 0.8 + rad * 0.2).clamp(0.0, 1.0)
+    }
+    if n == "spiral.png" {
+        let dx = u - 0.5
+        let dy = v - 0.5
+        let ang = dy.atan2(dx) / 6.2831853 + 0.5
+        let rad = ((dx * dx + dy * dy).sqrt() / 0.70710678).clamp(0.0, 1.0)
+        return ((rad * 4.0 + ang) % 1.0)
+    }
+    u
+}
+
+pub fn wipe_is_builtin(name: str) -> bool {
+    let n = name.lower()
+    n.ends_with(".png")
+}
+
+/// Luma value [0,1] of the wipe pattern at normalized (u, v).
+pub fn Transition.wipe_luma_at(tr: Transition, u: f32, v: f32) -> f32 {
+    let name = tr.settings.get_string("luma_image")
+    match tr.wipe_luma {
+        .Some(img) => {
+            let p = sample_frame(img, u, v)
+            (p.0 * 0.2126 + p.1 * 0.7152 + p.2 * 0.0722) / 255.0
+        },
+        .None => wipe_luma_procedural(name, u, v),
+    }
+}
+
+/// Render the transition between two canvas frames at `tr.mix`.
+pub fn transition_render(tr: Transition, from: Frame, to: Frame) -> Frame {
+    let w = if from.width > 0 { from.width } else { to.width }
+    let h = if from.height > 0 { from.height } else { to.height }
+    if w == 0 || h == 0 { return Frame.new(1, 1) }
+    let a = if from.width == w && from.height == h { from.clone() } else { from.scale(w, h, .Bilinear) }
+    let b = if to.width == w && to.height == h { to.clone() } else { to.scale(w, h, .Bilinear) }
+    let mix = tr.mix.clamp(0.0, 1.0)
+    match tr.kind {
+        .Cut => {
+            if mix >= 0.5 { b } else { a }
+        },
+        .Fade => {
+            let out = Frame.new(w, h)
+            let n = w.to_u64() * h.to_u64() * 4
+            for i in 0..n {
+                let av = a.data[i].to_f32()
+                let bv = b.data[i].to_f32()
+                out.data[i] = (av + (bv - av) * mix).clamp(0.0, 255.0).round().to_u8()
+            }
+            out
+        },
+        .FadeToColor => {
+            let sp_raw = tr.settings.get_double("switch_point").to_f32() / 100.0
+            let sp = sp_raw.clamp(0.01, 0.99)
+            let c = tr.settings.get_int("color").to_u32()
+            let cr = (c & 0xff).to_f32()
+            let cg = ((c >> 8) & 0xff).to_f32()
+            let cb = ((c >> 16) & 0xff).to_f32()
+            let ca = ((c >> 24) & 0xff).to_f32()
+            let out = Frame.new(w, h)
+            for y in 0..h.to_i32() {
+                for x in 0..w.to_i32() {
+                    let p = a.get_pixel(x, y)
+                    let q = b.get_pixel(x, y)
+                    let (r, g, bl, al) = if mix < sp {
+                        let t = mix / sp
+                        (p.0.to_f32() + (cr - p.0.to_f32()) * t, p.1.to_f32() + (cg - p.1.to_f32()) * t,
+                         p.2.to_f32() + (cb - p.2.to_f32()) * t, p.3.to_f32() + (ca - p.3.to_f32()) * t)
+                    } else {
+                        let t = (mix - sp) / (1.0 - sp)
+                        (cr + (q.0.to_f32() - cr) * t, cg + (q.1.to_f32() - cg) * t,
+                         cb + (q.2.to_f32() - cb) * t, ca + (q.3.to_f32() - ca) * t)
+                    }
+                    set_pixel_f32(mut out, x, y, r, g, bl, al)
+                }
+            }
+            out
+        },
+        .Swipe => {
+            let t = cubic_ease_in_out(mix)
+            let dir = transition_dir(tr.settings.get_string("direction"))
+            let swipe_in = tr.settings.get_bool("swipe_in")
+            let factor = if swipe_in { 1.0 - t } else { t }
+            let vx = dir.0 * factor
+            let vy = dir.1 * factor
+            let out = Frame.new(w, h)
+            let wf = w.to_f32()
+            let hf = h.to_f32()
+            for y in 0..h.to_i32() {
+                for x in 0..w.to_i32() {
+                    let u = (x.to_f32() + 0.5) / wf
+                    let v = (y.to_f32() + 0.5) / hf
+                    let su = u + vx
+                    let sv = v + vy
+                    let (r, g, bl, al) = if su >= 0.0 && su < 1.0 && sv >= 0.0 && sv < 1.0 {
+                        if swipe_in { sample_frame(b, su, sv) } else { sample_frame(a, su, sv) }
+                    } else {
+                        if swipe_in { sample_frame(a, u, v) } else { sample_frame(b, u, v) }
+                    }
+                    set_pixel_f32(mut out, x, y, r, g, bl, al)
+                }
+            }
+            out
+        },
+        .Slide => {
+            let t = cubic_ease_in_out(mix)
+            let dir = transition_dir(tr.settings.get_string("direction"))
+            let ax = dir.0 * t
+            let ay = dir.1 * t
+            let bx = dir.0 * (1.0 - t)
+            let by = dir.1 * (1.0 - t)
+            let out = Frame.new(w, h)
+            let wf = w.to_f32()
+            let hf = h.to_f32()
+            for y in 0..h.to_i32() {
+                for x in 0..w.to_i32() {
+                    let u = (x.to_f32() + 0.5) / wf
+                    let v = (y.to_f32() + 0.5) / hf
+                    let au = u + ax
+                    let av = v + ay
+                    let (r, g, bl, al) = if au >= 0.0 && au < 1.0 && av >= 0.0 && av < 1.0 {
+                        sample_frame(a, au, av)
+                    } else {
+                        sample_frame(b, u - bx, v - by)
+                    }
+                    set_pixel_f32(mut out, x, y, r, g, bl, al)
+                }
+            }
+            out
+        },
+        .Wipe => {
+            let invert = tr.settings.get_bool("luma_invert")
+            let soft = tr.settings.get_double("luma_softness").to_f32().clamp(0.0, 1.0)
+            let time = mix * (1.0 + soft)
+            let out = Frame.new(w, h)
+            let wf = w.to_f32()
+            let hf = h.to_f32()
+            for y in 0..h.to_i32() {
+                for x in 0..w.to_i32() {
+                    let u = (x.to_f32() + 0.5) / wf
+                    let v = (y.to_f32() + 0.5) / hf
+                    let luma = tr.wipe_luma_at(u, v)
+                    if invert { luma = 1.0 - luma }
+                    let pa = a.get_pixel(x, y)
+                    let pb = b.get_pixel(x, y)
+                    let (r, g, bl, al) = if luma <= time - soft {
+                        (pb.0.to_f32(), pb.1.to_f32(), pb.2.to_f32(), pb.3.to_f32())
+                    } else if luma >= time {
+                        (pa.0.to_f32(), pa.1.to_f32(), pa.2.to_f32(), pa.3.to_f32())
+                    } else {
+                        let alpha = if soft > 0.0 { (time - luma) / soft } else { 1.0 }
+                        (pa.0.to_f32() + (pb.0.to_f32() - pa.0.to_f32()) * alpha,
+                         pa.1.to_f32() + (pb.1.to_f32() - pa.1.to_f32()) * alpha,
+                         pa.2.to_f32() + (pb.2.to_f32() - pa.2.to_f32()) * alpha,
+                         pa.3.to_f32() + (pb.3.to_f32() - pa.3.to_f32()) * alpha)
+                    }
+                    set_pixel_f32(mut out, x, y, r, g, bl, al)
+                }
+            }
+            out
+        },
+        .Stinger => render_stinger(tr, a, b, w, h, mix),
+    }
+}
+
+priv fn render_stinger(tr: Transition, a: Frame, b: Frame, w: u32, h: u32, mix: f32) -> Frame {
+    let n = tr.stinger_frames.len()
+    if n == 0 {
+        if mix < tr.transition_point_fraction() { return a.clone() }
+        return b.clone()
+    }
+    let frame_ms = 1000.0 / tr.stinger_fps.max(1.0)
+    let dur = tr.duration_ms.to_f32()
+    let raw_idx = (mix * dur / frame_ms).floor().to_i64()
+    let idx: u64 = if raw_idx < 0 { 0 } else if raw_idx.to_u64() >= n { n - 1 } else { raw_idx.to_u64() }
+    let sf = tr.stinger_frames[idx]
+    let stinger = if sf.width == w && sf.height == h { sf.clone() } else { sf.scale(w, h, .Bilinear) }
+    let tp = tr.transition_point_fraction()
+    let matte = tr.settings.get_bool("track_matte_enabled")
+    let invert = tr.settings.get_bool("invert_matte")
+    let layout = tr.settings.get_int("track_matte_layout")
+    let out = Frame.new(w, h)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    for y in 0..h.to_i32() {
+        for x in 0..w.to_i32() {
+            let pa = a.get_pixel(x, y)
+            let pb = b.get_pixel(x, y)
+            let ps = stinger.get_pixel(x, y)
+            let base = if matte {
+                let u = (x.to_f32() + 0.5) / wf
+                let v = (y.to_f32() + 0.5) / hf
+                let m = sample_frame(stinger, u, v)
+                let luma = (m.0 * 0.2126 + m.1 * 0.7152 + m.2 * 0.0722) / 255.0
+                if invert { luma = 1.0 - luma }
+                lerp_rgba(
+                    (pa.0.to_f32(), pa.1.to_f32(), pa.2.to_f32(), pa.3.to_f32()),
+                    (pb.0.to_f32(), pb.1.to_f32(), pb.2.to_f32(), pb.3.to_f32()),
+                    luma)
+            } else if mix < tp {
+                (pa.0.to_f32(), pa.1.to_f32(), pa.2.to_f32(), pa.3.to_f32())
+            } else {
+                (pb.0.to_f32(), pb.1.to_f32(), pb.2.to_f32(), pb.3.to_f32())
+            }
+            let (r, g, bl, al): (f32, f32, f32, f32) = if matte && layout == 2 {
+                base
+            } else {
+                let sa = ps.3.to_f32() / 255.0
+                let ba = base.3 / 255.0
+                let oa = sa + ba * (1.0 - sa)
+                if oa <= 0.0 {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let sr = ps.0.to_f32() * sa + base.0 * ba * (1.0 - sa)
+                    let sg = ps.1.to_f32() * sa + base.1 * ba * (1.0 - sa)
+                    let sb = ps.2.to_f32() * sa + base.2 * ba * (1.0 - sa)
+                    (sr / oa, sg / oa, sb / oa, oa * 255.0)
+                }
+            }
+            set_pixel_f32(mut out, x, y, r, g, bl, al)
+        }
+    }
+    out
+}
+
+/// OBS direction vectors: left (1,0), right (-1,0), up (0,1), down (0,-1).
+priv fn transition_dir(direction: str) -> (f32, f32) {
+    if direction == "right" { (-1.0, 0.0) }
+    else if direction == "up" { (0.0, 1.0) }
+    else if direction == "down" { (0.0, -1.0) }
+    else { (1.0, 0.0) }
+}
+
+// ---------------------------------------------------------------------------
+// Audio crossfading
+// ---------------------------------------------------------------------------
+
+/// Per-source audio weights (a_weight, b_weight) at the current mix.
+pub fn Transition.audio_weights(tr: Transition) -> (f32, f32) {
+    let t = tr.mix.clamp(0.0, 1.0)
+    match tr.kind {
+        .Cut => if t >= 0.5 { (0.0, 1.0) } else { (1.0, 0.0) },
+        .Fade | .FadeToColor | .Wipe => (1.0 - t, t),
+        .Swipe | .Slide => {
+            let e = cubic_ease_in_out(t)
+            (1.0 - e, e)
+        },
+        .Stinger => {
+            let style = tr.settings.get_int("audio_fade_style")
+            if style == 1 {
+                (1.0 - t, t)
+            } else {
+                let tp = tr.transition_point_fraction()
+                let a_mul = 1.0 / tp
+                let b_mul = 1.0 / (1.0 - tp)
+                let wa = (1.0 - (t * a_mul).min(1.0)).clamp(0.0, 1.0)
+                let wb = (1.0 - ((1.0 - t) * b_mul).min(1.0)).clamp(0.0, 1.0)
+                (wa, wb)
+            }
+        },
+    }
+}
+
+/// Mix the audio of sources A and B according to the transition's weights.
+pub fn transition_audio(tr: Transition, a: AudioBuffer, b: AudioBuffer) -> AudioBuffer {
+    let (wa, wb) = tr.audio_weights()
+    let frames = if a.frames > b.frames { a.frames } else { b.frames }
+    let sr = if a.sample_rate != 0 { a.sample_rate } else { b.sample_rate }
+    let speakers = if a.data.len() > 0 { a.speakers } else { b.speakers }
+    let out = AudioBuffer.new(sr, speakers, frames)
+    let ch = out.data.len()
+    let n = frames.to_u64()
+    for c in 0..ch {
+        for i in 0..n {
+            let av: f32 = if c < a.data.len() && i < a.frames.to_u64() { a.data[c][i] } else { 0.0 }
+            let bv: f32 = if c < b.data.len() && i < b.frames.to_u64() { b.data[c][i] } else { 0.0 }
+            out.data[c][i] = av * wa + bv * wb
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Properties and registry metadata
+// ---------------------------------------------------------------------------
+
+/// OBS-style property list for a transition type.
+pub fn transition_properties(transition_type: str) -> Properties {
+    let p = Properties.new()
+    match transition_type {
+        "fade_transition" => {
+            p.add_int_slider("duration", "Duration", 300, 1, 60000, 1)
+        },
+        "fade_to_color_transition" => {
+            p.add_color("color", "Color", 0xFF000000)
+            p.add_int_slider("switch_point", "Switch Point", 50, 0, 100, 1)
+            p.add_int_slider("duration", "Duration", 300, 1, 60000, 1)
+        },
+        "swipe_transition" => {
+            p.add_list("direction", "Direction", .Dropdown, "left")
+            p.add_item("direction", "left", "Left")
+            p.add_item("direction", "right", "Right")
+            p.add_item("direction", "up", "Up")
+            p.add_item("direction", "down", "Down")
+            p.add_bool("swipe_in", "Swipe In", false)
+            p.add_int_slider("duration", "Duration", 300, 1, 60000, 1)
+        },
+        "slide_transition" => {
+            p.add_list("direction", "Direction", .Dropdown, "left")
+            p.add_item("direction", "left", "Left")
+            p.add_item("direction", "right", "Right")
+            p.add_item("direction", "up", "Up")
+            p.add_item("direction", "down", "Down")
+            p.add_int_slider("duration", "Duration", 300, 1, 60000, 1)
+        },
+        "obs_stinger_transition" => {
+            p.add_path("path", "Video File", "Video Files (*.png;*.bmp;*.jpg)", "")
+            p.add_list("tp_type", "Transition Point Type", .Dropdown, "time")
+            p.add_item("tp_type", "time", "Time (milliseconds)")
+            p.add_item("tp_type", "frame", "Frame")
+            p.add_int("transition_point", "Transition Point", 0, 0, 120000)
+            p.add_bool("hw_decode", "Hardware Decode", true)
+            p.add_bool("preload", "Preload Video To RAM", false)
+            p.add_bool("track_matte_enabled", "Track Matte", false)
+            p.add_list("track_matte_layout", "Track Matte Layout", .Dropdown, "0")
+            p.add_item("track_matte_layout", "0", "Matte Only")
+            p.add_item("track_matte_layout", "1", "Horizontal")
+            p.add_item("track_matte_layout", "2", "Mask")
+            p.add_bool("invert_matte", "Invert Track Matte", false)
+            p.add_list("audio_fade_style", "Audio Fade Style", .Dropdown, "0")
+            p.add_item("audio_fade_style", "0", "Fade Out / Fade In")
+            p.add_item("audio_fade_style", "1", "Crossfade")
+        },
+        "wipe_transition" => {
+            p.add_list("luma_image", "Wipe Image", .Dropdown, "linear-h.png")
+            p.add_item("luma_image", "linear-h.png", "Linear Horizontal")
+            p.add_item("luma_image", "linear-v.png", "Linear Vertical")
+            p.add_item("luma_image", "linear-topleft.png", "Linear Top Left")
+            p.add_item("luma_image", "linear-topright.png", "Linear Top Right")
+            p.add_item("luma_image", "circular.png", "Circular")
+            p.add_item("luma_image", "box-topleft.png", "Box Top Left")
+            p.add_item("luma_image", "box-topright.png", "Box Top Right")
+            p.add_item("luma_image", "box-botleft.png", "Box Bottom Left")
+            p.add_item("luma_image", "box-botright.png", "Box Bottom Right")
+            p.add_item("luma_image", "barndoor-h.png", "Barndoor Horizontal")
+            p.add_item("luma_image", "barndoor-v.png", "Barndoor Vertical")
+            p.add_item("luma_image", "square.png", "Square")
+            p.add_item("luma_image", "checkerboard-small.png", "Checkerboard Small")
+            p.add_item("luma_image", "strips-h.png", "Strips Horizontal")
+            p.add_item("luma_image", "strips-v.png", "Strips Vertical")
+            p.add_item("luma_image", "zigzag-h.png", "Zigzag Horizontal")
+            p.add_item("luma_image", "zigzag-v.png", "Zigzag Vertical")
+            p.add_item("luma_image", "clock.png", "Clock")
+            p.add_item("luma_image", "spiral.png", "Spiral")
+            p.add_bool("luma_invert", "Invert Image", false)
+            p.add_float("luma_softness", "Softness", 0.03, 0.0, 1.0)
+            p.add_int_slider("duration", "Duration", 300, 1, 60000, 1)
+        },
+        _ => {},
+    }
+    p
+}
+
+/// Registry metadata for every built-in transition.
+pub fn transition_type_infos() -> Vec<SourceTypeInfo> {
+    let ids = [
+        "cut_transition", "fade_transition", "fade_to_color_transition", "swipe_transition",
+        "slide_transition", "obs_stinger_transition", "wipe_transition",
+    ]
+    let out = Vec.new()
+    for id in ids {
+        out.push(SourceTypeInfo {
+            id: id.clone(),
+            name: transition_display_name(id),
+            kind: .Transition,
+            output_flags: SOURCE_VIDEO | SOURCE_AUDIO,
+            caps: 0,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn solid_frame(w: u32, h: u32, r: u8, g: u8, b: u8) -> Frame {
+    Frame.filled(w, h, r, g, b, 255)
+}
+
+test "transition registry, defaults and lifecycle" {
+    assert transition_kind_for("fade_transition") == .Fade
+    assert transition_kind_for("wipe_transition") == .Wipe
+    assert transition_display_name("obs_stinger_transition") == "Stinger"
+    assert transition_type_infos().len() == 7
+    let tr = make_transition(1, "Fade", "fade_transition", Data.new())
+    assert tr.kind == .Fade && tr.duration_ms == 300
+    assert tr.mix == 1.0 && !tr.is_active()
+    tr.start(300)
+    assert tr.is_active() && tr.mix == 0.0
+    assert tr.update(150.0)
+    assert (tr.mix - 0.5).abs() < 0.001
+    assert !tr.update(200.0)
+    assert tr.mix == 1.0 && !tr.is_active()
+    let cut = make_transition(2, "Cut", "cut_transition", Data.new())
+    cut.start(300)
+    assert !cut.is_active() && cut.mix == 1.0
+    let f2c = make_transition(3, "FadeToColor", "fade_to_color_transition", Data.new())
+    assert f2c.settings.get_int("switch_point") == 50
+    assert f2c.settings.get_int("color") == 0xFF000000
+}
+
+test "fade and fade to color rendering" {
+    let a = solid_frame(4, 4, 255, 0, 0)
+    let b = solid_frame(4, 4, 0, 0, 255)
+    let tr = make_transition(1, "Fade", "fade_transition", Data.new())
+    tr.set_mix(0.5)
+    let out = transition_render(tr, a, b)
+    let p = out.get_pixel(0, 0)
+    assert (p.0.to_i32() - 128).abs() <= 1 && (p.2.to_i32() - 128).abs() <= 1
+
+    let f2c = make_transition(2, "F2C", "fade_to_color_transition", {
+        let d = Data.new()
+        d.set_int("color", 0xFF00FF00)
+        d.set_int("switch_point", 50)
+        d
+    })
+    f2c.set_mix(0.25)
+    let o1 = transition_render(f2c, a, b)
+    let q = o1.get_pixel(0, 0)
+    assert q.0 >= 127 && q.1 >= 127 && q.2 == 0
+    f2c.set_mix(0.75)
+    let o2 = transition_render(f2c, a, b)
+    let r = o2.get_pixel(0, 0)
+    assert r.0 == 0 && r.1 >= 127 && r.2 >= 127
+    f2c.set_mix(0.0)
+    let o0 = transition_render(f2c, a, b)
+    assert o0.get_pixel(0, 0) == (255, 0, 0, 255)
+    f2c.set_mix(1.0)
+    let o3 = transition_render(f2c, a, b)
+    assert o3.get_pixel(0, 0) == (0, 0, 255, 255)
+}
+
+test "cut, swipe and slide rendering" {
+    let a = solid_frame(8, 4, 255, 0, 0)
+    let b = solid_frame(8, 4, 0, 0, 255)
+    let cut = make_transition(1, "Cut", "cut_transition", Data.new())
+    cut.set_mix(0.0)
+    assert transition_render(cut, a, b).get_pixel(0, 0).0 == 255
+    cut.set_mix(1.0)
+    assert transition_render(cut, a, b).get_pixel(0, 0).2 == 255
+
+    // Swipe left at t=0.5: cubic ease = 0.5, swipe_val = (0.5, 0); left half samples A, right half B.
+    let sw = make_transition(2, "Swipe", "swipe_transition", Data.new())
+    sw.set_mix(0.5)
+    let o = transition_render(sw, a, b)
+    assert o.get_pixel(1, 2).0 == 255
+    assert o.get_pixel(6, 2).2 == 255
+    sw.set_mix(0.0)
+    let o0 = transition_render(sw, a, b)
+    assert o0.get_pixel(7, 0).0 == 255
+    sw.set_mix(1.0)
+    let o1 = transition_render(sw, a, b)
+    assert o1.get_pixel(0, 0).2 == 255
+
+    // Slide left at t=0.5: A shifted left by half, B enters from the right.
+    let sl = make_transition(3, "Slide", "slide_transition", Data.new())
+    sl.set_mix(0.5)
+    let s = transition_render(sl, a, b)
+    assert s.get_pixel(1, 2).0 == 255
+    assert s.get_pixel(6, 2).2 == 255
+}
+
+test "wipe rendering with luma patterns" {
+    let a = solid_frame(10, 10, 255, 0, 0)
+    let b = solid_frame(10, 10, 0, 0, 255)
+    let w = make_transition(1, "Wipe", "wipe_transition", {
+        let d = Data.new()
+        d.set_string("luma_image", "linear-h.png")
+        d.set_double("luma_softness", 0.0)
+        d
+    })
+    w.set_mix(0.5)
+    let o = transition_render(w, a, b)
+    assert o.get_pixel(0, 5).2 == 255
+    assert o.get_pixel(9, 5).0 == 255
+    let inv = make_transition(2, "Wipe", "wipe_transition", {
+        let d = Data.new()
+        d.set_string("luma_image", "linear-h.png")
+        d.set_bool("luma_invert", true)
+        d.set_double("luma_softness", 0.0)
+        d
+    })
+    inv.set_mix(0.5)
+    let oi = transition_render(inv, a, b)
+    assert oi.get_pixel(0, 5).0 == 255
+    assert oi.get_pixel(9, 5).2 == 255
+    assert wipe_luma_procedural("circular.png", 0.5, 0.5) == 0.0
+    assert (wipe_luma_procedural("linear-v.png", 0.0, 0.75) - 0.75).abs() < 0.001
+    assert transition_properties("wipe_transition").has("luma_image")
+}
+
+test "stinger frames and audio weights" {
+    let a = solid_frame(4, 4, 255, 0, 0)
+    let b = solid_frame(4, 4, 0, 0, 255)
+    let st = make_transition(1, "Stinger", "obs_stinger_transition", {
+        let d = Data.new()
+        d.set_int("transition_point", 100)
+        d.set_int("audio_fade_style", 1)
+        d
+    })
+    let black = Frame.filled(4, 4, 0, 0, 0, 0)
+    let white = Frame.filled(4, 4, 0, 255, 0, 255)
+    st.stinger_frames.push(black)
+    st.stinger_frames.push(white)
+    st.duration_ms = 350
+    st.stinger_fps = 30.0
+    let tp = st.transition_point_fraction()
+    assert (tp - (100.0 / 350.0)).abs() < 0.01
+    // mix 0.05 -> frame 0 (transparent), before transition point: source A shows.
+    st.set_mix(0.05)
+    let o1 = transition_render(st, a, b)
+    assert o1.get_pixel(0, 0).0 == 255
+    // mix 0.5 -> frame 1 (opaque green) drawn over source B.
+    st.set_mix(0.5)
+    let o2 = transition_render(st, a, b)
+    assert o2.get_pixel(0, 0).1 == 255
+    assert o2.get_pixel(0, 0).0 == 0
+    // A stinger with transparent frames switches A -> B at the transition point.
+    let st2 = make_transition(2, "Stinger2", "obs_stinger_transition", {
+        let d = Data.new()
+        d.set_int("transition_point", 100)
+        d.set_int("audio_fade_style", 1)
+        d
+    })
+    st2.stinger_frames.push(Frame.filled(4, 4, 0, 0, 0, 0))
+    st2.stinger_frames.push(Frame.filled(4, 4, 0, 0, 0, 0))
+    st2.duration_ms = 350
+    st2.stinger_fps = 30.0
+    st2.set_mix(0.2)
+    let oa = transition_render(st2, a, b)
+    assert oa.get_pixel(0, 0).0 == 255
+    st2.set_mix(0.9)
+    let ob = transition_render(st2, a, b)
+    assert ob.get_pixel(0, 0).2 == 255
+    let (wa, wb) = st.audio_weights()
+    assert (wa - 0.5).abs() < 0.001 && (wb - 0.5).abs() < 0.001
+
+    let fade = make_transition(2, "Fade", "fade_transition", Data.new())
+    fade.set_mix(0.5)
+    let au = AudioBuffer.tone(48000, .Mono, 100, 440.0, 1.0, .Sine, 0.0)
+    let bv = AudioBuffer.tone(48000, .Mono, 100, 440.0, 0.5, .Sine, 0.0)
+    let mixed = transition_audio(fade, au, bv)
+    assert mixed.frames == 100 && mixed.data.len() == 1
+    assert (mixed.data[0][25] - (au.data[0][25] * 0.5 + bv.data[0][25] * 0.5)).abs() < 0.0001
+}

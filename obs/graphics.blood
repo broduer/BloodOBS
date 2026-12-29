@@ -1,0 +1,520 @@
+/// Software graphics layer: 2D affine matrices, alpha blending with OBS blend
+/// modes, transformed sprite drawing, primitives and a 5x7 bitmap font.
+namespace obs
+
+/// 2D affine matrix [a c tx; b d ty; 0 0 1] (column-major terms like matrix4).
+@derive(Copy, Show)
+pub struct Mat2D {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub tx: f32 = 0.0
+    pub ty: f32 = 0.0
+}
+
+pub fn Mat2D.identity() -> Mat2D { Mat2D {} }
+
+pub fn Mat2D.translate(x: f32, y: f32) -> Mat2D { Mat2D { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: x, ty: y } }
+
+pub fn Mat2D.scale(sx: f32, sy: f32) -> Mat2D { Mat2D { a: sx, b: 0.0, c: 0.0, d: sy, tx: 0.0, ty: 0.0 } }
+
+pub fn Mat2D.rotate(degrees: f32) -> Mat2D {
+    let rad = degrees * 0.017453292
+    let cs = rad.cos()
+    let sn = rad.sin()
+    Mat2D { a: cs, b: sn, c: -sn, d: cs, tx: 0.0, ty: 0.0 }
+}
+
+/// Matrix product `m * n` (apply n first, then m).
+pub fn Mat2D.mul(m: Mat2D, n: Mat2D) -> Mat2D {
+    Mat2D {
+        a: m.a * n.a + m.c * n.b,
+        b: m.b * n.a + m.d * n.b,
+        c: m.a * n.c + m.c * n.d,
+        d: m.b * n.c + m.d * n.d,
+        tx: m.a * n.tx + m.c * n.ty + m.tx,
+        ty: m.b * n.tx + m.d * n.ty + m.ty,
+    }
+}
+
+pub fn Mat2D.apply(m: Mat2D, x: f32, y: f32) -> (f32, f32) {
+    (m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty)
+}
+
+pub fn Mat2D.determinant(m: Mat2D) -> f32 { m.a * m.d - m.b * m.c }
+
+pub fn Mat2D.invert(m: Mat2D) -> Option<Mat2D> {
+    let det = m.determinant()
+    if det.abs() < 0.0000001 { return .None }
+    let inv = 1.0 / det
+    .Some(Mat2D {
+        a: m.d * inv,
+        b: -m.b * inv,
+        c: -m.c * inv,
+        d: m.a * inv,
+        tx: (m.c * m.ty - m.d * m.tx) * inv,
+        ty: (m.b * m.tx - m.a * m.ty) * inv,
+    })
+}
+
+pub fn Mat2D.is_identity(m: Mat2D) -> bool {
+    (m.a - 1.0).abs() < 0.00001 && m.b.abs() < 0.00001 && m.c.abs() < 0.00001
+        && (m.d - 1.0).abs() < 0.00001 && m.tx.abs() < 0.00001 && m.ty.abs() < 0.00001
+}
+
+/// Blend a normalized channel according to an OBS blending type.
+pub fn blend_channel(mode: BlendingType, dst: f32, src: f32) -> f32 {
+    match mode {
+        .Normal => src,
+        .Additive => (dst + src).clamp(0.0, 1.0),
+        .Subtract => (dst - src).clamp(0.0, 1.0),
+        .Screen => 1.0 - (1.0 - dst) * (1.0 - src),
+        .Multiply => dst * src,
+        .Lighten => if src > dst { src } else { dst },
+        .Darken => if src < dst { src } else { dst },
+    }
+}
+
+/// Source-over composite `src` onto `dst` with straight alpha.
+pub fn blend_pixel(
+    dst: (u8, u8, u8, u8),
+    src: (u8, u8, u8, u8),
+    mode: BlendingType,
+    opacity: f32,
+) -> (u8, u8, u8, u8) {
+    let sa = (src.3.to_f32() / 255.0) * opacity.clamp(0.0, 1.0)
+    if sa <= 0.0 { return dst }
+    let da = dst.3.to_f32() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 0.0 { return (0, 0, 0, 0) }
+    let blend_r = blend_channel(mode, dst.0.to_f32() / 255.0, src.0.to_f32() / 255.0)
+    let blend_g = blend_channel(mode, dst.1.to_f32() / 255.0, src.1.to_f32() / 255.0)
+    let blend_b = blend_channel(mode, dst.2.to_f32() / 255.0, src.2.to_f32() / 255.0)
+    let r = (blend_r * sa + (dst.0.to_f32() / 255.0) * da * (1.0 - sa)) / out_a
+    let g = (blend_g * sa + (dst.1.to_f32() / 255.0) * da * (1.0 - sa)) / out_a
+    let b = (blend_b * sa + (dst.2.to_f32() / 255.0) * da * (1.0 - sa)) / out_a
+    (
+        (r * 255.0).clamp(0.0, 255.0).round().to_u8(),
+        (g * 255.0).clamp(0.0, 255.0).round().to_u8(),
+        (b * 255.0).clamp(0.0, 255.0).round().to_u8(),
+        (out_a * 255.0).clamp(0.0, 255.0).round().to_u8(),
+    )
+}
+
+priv fn sample_premul(f: Frame, x: f32, y: f32) -> (f32, f32, f32, f32) {
+    let w = f.width.to_i32()
+    let h = f.height.to_i32()
+    let x0 = x.floor().to_i32()
+    let y0 = y.floor().to_i32()
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let cx0 = std.num.clamp(x0, 0, w - 1)
+    let cy0 = std.num.clamp(y0, 0, h - 1)
+    let cx1 = std.num.clamp(x0 + 1, 0, w - 1)
+    let cy1 = std.num.clamp(y0 + 1, 0, h - 1)
+    let p00 = f.get_pixel(cx0, cy0)
+    let p10 = f.get_pixel(cx1, cy0)
+    let p01 = f.get_pixel(cx0, cy1)
+    let p11 = f.get_pixel(cx1, cy1)
+    let w00 = (1.0 - fx) * (1.0 - fy)
+    let w10 = fx * (1.0 - fy)
+    let w01 = (1.0 - fx) * fy
+    let w11 = fx * fy
+    let a00 = p00.3.to_f32() / 255.0
+    let a10 = p10.3.to_f32() / 255.0
+    let a01 = p01.3.to_f32() / 255.0
+    let a11 = p11.3.to_f32() / 255.0
+    let a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11
+    let r = (p00.0.to_f32() * a00 * w00 + p10.0.to_f32() * a10 * w10 + p01.0.to_f32() * a01 * w01 + p11.0.to_f32() * a11 * w11) / 255.0
+    let g = (p00.1.to_f32() * a00 * w00 + p10.1.to_f32() * a10 * w10 + p01.1.to_f32() * a01 * w01 + p11.1.to_f32() * a11 * w11) / 255.0
+    let b = (p00.2.to_f32() * a00 * w00 + p10.2.to_f32() * a10 * w10 + p01.2.to_f32() * a01 * w01 + p11.2.to_f32() * a11 * w11) / 255.0
+    (r, g, b, a)
+}
+
+/// Draw `src` onto `dst` under affine transform `m` (source pixel space to dst space).
+pub fn draw_frame(
+    mut dst: Frame,
+    src: Frame,
+    m: Mat2D,
+    mode: BlendingType,
+    opacity: f32,
+) {
+    draw_frame_region(mut dst, src, m, mode, opacity, 0.0, 0.0, src.width.to_f32(), src.height.to_f32(), false)
+}
+
+/// Draw `src` onto `dst` under affine transform `m`, sampling only the source
+/// region [rx0, rx1) x [ry0, ry1) in source pixel coordinates. When `point` is
+/// true nearest-neighbour sampling is used (scale filter Point/Disable).
+pub fn draw_frame_region(
+    mut dst: Frame,
+    src: Frame,
+    m: Mat2D,
+    mode: BlendingType,
+    opacity: f32,
+    rx0: f32,
+    ry0: f32,
+    rx1: f32,
+    ry1: f32,
+    point: bool,
+) {
+    if src.is_empty() || dst.is_empty() || opacity <= 0.0 { return }
+    let inv = match m.invert() {
+        .Some(i) => i,
+        .None => return,
+    }
+    let dw = dst.width.to_i32()
+    let dh = dst.height.to_i32()
+    for y in 0..dh {
+        let py = y.to_f32() + 0.5
+        for x in 0..dw {
+            let px = x.to_f32() + 0.5
+            let (ux, uy) = inv.apply(px, py)
+            if ux < rx0 || uy < ry0 || ux >= rx1 || uy >= ry1 { continue }
+            let (r, g, b, a) = if point {
+                let p = src.get_pixel((ux - 0.5).round().to_i32(), (uy - 0.5).round().to_i32())
+                let pa = p.3.to_f32() / 255.0
+                (p.0.to_f32() * pa / 255.0, p.1.to_f32() * pa / 255.0, p.2.to_f32() * pa / 255.0, pa)
+            } else {
+                sample_premul(src, ux - 0.5, uy - 0.5)
+            }
+            if a <= 0.0 { continue }
+            let sa = a.clamp(0.0, 1.0)
+            let sr = ((r / a) * 255.0).clamp(0.0, 255.0).round().to_u8()
+            let sg = ((g / a) * 255.0).clamp(0.0, 255.0).round().to_u8()
+            let sb = ((b / a) * 255.0).clamp(0.0, 255.0).round().to_u8()
+            let s_alpha = (sa * 255.0).round().to_u8()
+            let d = dst.get_pixel(x, y)
+            let out = blend_pixel(d, (sr, sg, sb, s_alpha), mode, opacity)
+            dst.set_pixel(x, y, out.0, out.1, out.2, out.3)
+        }
+    }
+}
+
+/// Draw `src` at an integer position with no scaling (fast source-over path).
+pub fn draw_sprite(
+    mut dst: Frame,
+    src: Frame,
+    x: i32,
+    y: i32,
+    mode: BlendingType,
+    opacity: f32,
+) {
+    if src.is_empty() || dst.is_empty() || opacity <= 0.0 { return }
+    let sw = src.width.to_i32()
+    let sh = src.height.to_i32()
+    for sy in 0..sh {
+        let dy = y + sy
+        if dy < 0 || dy >= dst.height.to_i32() { continue }
+        for sx in 0..sw {
+            let dx = x + sx
+            if dx < 0 || dx >= dst.width.to_i32() { continue }
+            let s = src.get_pixel(sx, sy)
+            if s.3 == 0 { continue }
+            let d = dst.get_pixel(dx, dy)
+            let out = blend_pixel(d, s, mode, opacity)
+            dst.set_pixel(dx, dy, out.0, out.1, out.2, out.3)
+        }
+    }
+}
+
+/// Draw `src` into the destination rectangle (dx, dy, dw, dh) with blending.
+pub fn draw_scaled(
+    mut dst: Frame,
+    src: Frame,
+    dx: f32,
+    dy: f32,
+    dw: f32,
+    dh: f32,
+    mode: BlendingType,
+    opacity: f32,
+) {
+    if src.is_empty() || dw <= 0.0 || dh <= 0.0 { return }
+    let sx = dw / src.width.to_f32()
+    let sy = dh / src.height.to_f32()
+    let m = Mat2D.translate(dx, dy).mul(Mat2D.scale(sx, sy))
+    draw_frame(mut dst, src, m, mode, opacity)
+}
+
+/// Alpha-blended filled rectangle.
+pub fn draw_rect(
+    mut dst: Frame,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    mode: BlendingType,
+) {
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = std.num.clamp(x + w, 0, dst.width.to_i32())
+    let y1 = std.num.clamp(y + h, 0, dst.height.to_i32())
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let d = dst.get_pixel(xx, yy)
+            let out = blend_pixel(d, (r, g, b, a), mode, 1.0)
+            dst.set_pixel(xx, yy, out.0, out.1, out.2, out.3)
+        }
+    }
+}
+
+/// Rectangle outline (used for selection handles and UI overlays).
+pub fn draw_rect_outline(
+    mut dst: Frame,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    thickness: i32,
+) {
+    let t = if thickness < 1 { 1 } else { thickness }
+    draw_rect(mut dst, x, y, w, t, r, g, b, a, .Normal)
+    draw_rect(mut dst, x, y + h - t, w, t, r, g, b, a, .Normal)
+    draw_rect(mut dst, x, y, t, h, r, g, b, a, .Normal)
+    draw_rect(mut dst, x + w - t, y, t, h, r, g, b, a, .Normal)
+}
+
+/// Bresenham line with alpha blending.
+pub fn draw_line(
+    mut dst: Frame,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let px = x0
+    let py = y0
+    let dx = (x1 - x0).abs()
+    let sx = if x0 < x1 { 1 } else { -1 }
+    let dy = -((y1 - y0).abs())
+    let sy = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    while true {
+        let d = dst.get_pixel(px, py)
+        let out = blend_pixel(d, (r, g, b, a), .Normal, 1.0)
+        dst.set_pixel(px, py, out.0, out.1, out.2, out.3)
+        if px == x1 && py == y1 { break }
+        let e2 = 2 * err
+        if e2 >= dy {
+            err += dy
+            px += sx
+        }
+        if e2 <= dx {
+            err += dx
+            py += sy
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5x7 bitmap font (ASCII 32..126), one 10-hex-char string per glyph:
+// five columns, each a 7-bit column mask (bit 0 = top row).
+// ---------------------------------------------------------------------------
+
+priv fn font_glyph(ch: u8) -> str {
+    let glyphs: [str; 95] = [
+        "0000000000", "00005F0000", "0007000700", "147F147F14", "242A7F2A12",
+        "2313086462", "3649552250", "0005030000", "001C224100", "0041221C00",
+        "14083E0814", "08083E0808", "0050300000", "0808080808", "0060600000",
+        "2010080402", "3E5149453E", "00427F4000", "4261514946", "2141454B31",
+        "1814127F10", "2745454539", "3C4A494930", "0171090503", "3649494936",
+        "064949291E", "0036360000", "0056360000", "0008142241", "1414141414",
+        "4122140800", "0201510906", "324979413E", "7E1111117E", "7F49494936",
+        "3E41414122", "7F4141221C", "7F49494941", "7F09090901", "3E4149497A",
+        "7F0808087F", "00417F4100", "2040413F01", "7F08142241", "7F40404040",
+        "7F020C027F", "7F0408107F", "3E4141413E", "7F09090906", "3E4151215E",
+        "7F09192946", "4649494931", "01017F0101", "3F4040403F", "1F2040201F",
+        "3F4038403F", "6314081463", "0708700807", "6151494543", "007F414100",
+        "0204081020", "0041417F00", "0402010204", "4040404040", "0001020400",
+        "2054545478", "7F48444438", "3844444420", "384444487F", "3854545418",
+        "087E090102", "0C5252523E", "7F08040478", "00447D4000", "2040443D00",
+        "7F10284400", "00417F4000", "7C04180478", "7C08040478", "3844444438",
+        "7C14141408", "081414187C", "7C08040408", "4854545420", "043F444020",
+        "3C4040207C", "1C2040201C", "3C4030403C", "4428102844", "0C5050503C",
+        "4464544C44", "0008364100", "00007F0000", "0041360800", "0804081008",
+    ]
+    if ch < 32 || ch > 126 { return "0000000000" }
+    glyphs[(ch - 32).to_u64()].clone()
+}
+
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 0 }
+}
+
+/// Column bitmask (7 bits) of glyph `ch` at column `col` (0..5).
+pub fn font_column(ch: u8, col: u64) -> u8 {
+    let g = font_glyph(ch)
+    if col >= 5 { return 0 }
+    let at = col * 2
+    (hex_nibble(g.byte(at)) << 4) | hex_nibble(g.byte(at + 1))
+}
+
+/// Pixel size of `text` rendered with the built-in font at integer `scale`.
+pub fn text_size(text: str, scale: u32) -> (u32, u32) {
+    let sc = if scale == 0 { 1 } else { scale }
+    let max_cols: u64 = 0
+    let cols: u64 = 0
+    let lines: u64 = 1
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            if cols > max_cols { max_cols = cols }
+            cols = 0
+            lines += 1
+        } else {
+            cols += 1
+        }
+    }
+    if cols > max_cols { max_cols = cols }
+    if max_cols == 0 { return (0, (lines * 8 * sc.to_u64()).to_u32()) }
+    let w = (max_cols * 6 - 1) * sc.to_u64()
+    let h = (lines * 8 - 1) * sc.to_u64()
+    (w.to_u32(), h.to_u32())
+}
+
+/// Draw text with the built-in 5x7 font (6x8 cells, scaled by `scale`).
+pub fn draw_text(
+    mut dst: Frame,
+    x: i32,
+    y: i32,
+    text: str,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    scale: u32,
+) {
+    let sc = if scale == 0 { 1 } else { scale }
+    let sc_i = sc.to_i32()
+    let cx = x
+    let cy = y
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == '\n' {
+            cx = x
+            cy += 8 * sc_i
+            continue
+        }
+        for col in 0..5u64 {
+            let bits = font_column(ch, col)
+            for row in 0..7u64 {
+                let bits32 = bits.to_u32()
+                if ((bits32 >> row.to_u32()) & 1) != 0 {
+                    draw_rect(mut dst, cx + col.to_i32() * sc_i, cy + row.to_i32() * sc_i, sc_i, sc_i, r, g, b, a, .Normal)
+                }
+            }
+        }
+        cx += 6 * sc_i
+    }
+}
+
+/// Draw text aligned inside the box (x, y, w, h).
+pub fn draw_text_aligned(
+    mut dst: Frame,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: str,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    scale: u32,
+    align: TextAlign,
+    valign: TextVAlign,
+) {
+    let (tw, th) = text_size(text, scale)
+    let ox = match align {
+        .Left => 0,
+        .Center => (w - tw.to_i32()) / 2,
+        .Right => w - tw.to_i32(),
+    }
+    let oy = match valign {
+        .Top => 0,
+        .Center => (h - th.to_i32()) / 2,
+        .Bottom => h - th.to_i32(),
+    }
+    draw_text(mut dst, x + ox, y + oy, text, r, g, b, a, scale)
+}
+
+test "matrix composition and inverse" {
+    let m = Mat2D.translate(100.0, 50.0).mul(Mat2D.rotate(90.0))
+    let (x, y) = m.apply(10.0, 0.0)
+    assert (x - 100.0).abs() < 0.01 && (y - 60.0).abs() < 0.01
+    assert m.invert() is .Some(_)
+    let inv = m.invert() ?? Mat2D.identity()
+    let back = inv.apply(x, y)
+    assert (back.0 - 10.0).abs() < 0.01 && back.1.abs() < 0.01
+    let scaled = Mat2D.scale(2.0, 3.0)
+    let (sx, sy) = scaled.apply(4.0, 5.0)
+    assert sx == 8.0 && sy == 15.0
+    assert Mat2D.identity().is_identity()
+}
+
+test "blend modes" {
+    let dst: (u8, u8, u8, u8) = (100, 100, 100, 255)
+    let src: (u8, u8, u8, u8) = (200, 50, 150, 255)
+    let normal = blend_pixel(dst, src, .Normal, 1.0)
+    assert normal == (200, 50, 150, 255)
+    let half = blend_pixel(dst, src, .Normal, 0.5)
+    assert (half.0.to_i32() - 150).abs() <= 1
+    let add = blend_pixel((100, 100, 100, 255), (100, 100, 100, 255), .Additive, 1.0)
+    assert add.0 == 200
+    let mul = blend_pixel((200, 200, 200, 255), (128, 128, 128, 255), .Multiply, 1.0)
+    assert mul.0 == 100
+    let transparent = blend_pixel(dst, (255, 0, 0, 0), .Normal, 1.0)
+    assert transparent == dst
+}
+
+test "sprite drawing and alpha" {
+    let dst = Frame.filled(4, 4, 0, 0, 0, 255)
+    let src = Frame.filled(2, 2, 255, 0, 0, 255)
+    draw_sprite(mut dst, src, 1, 1, .Normal, 1.0)
+    assert dst.get_pixel(0, 0).0 == 0
+    assert dst.get_pixel(1, 1) == (255, 0, 0, 255)
+    assert dst.get_pixel(2, 2) == (255, 0, 0, 255)
+    assert dst.get_pixel(3, 3).0 == 0
+    let scaled = Frame.filled(4, 4, 0, 0, 0, 255)
+    draw_scaled(mut scaled, src, 0.0, 0.0, 4.0, 4.0, .Normal, 1.0)
+    assert scaled.get_pixel(3, 3) == (255, 0, 0, 255)
+    let semi = Frame.filled(1, 1, 255, 255, 255, 128)
+    let bg = Frame.filled(1, 1, 0, 0, 0, 255)
+    draw_sprite(mut bg, semi, 0, 0, .Normal, 1.0)
+    assert (bg.get_pixel(0, 0).0.to_i32() - 128).abs() <= 1
+}
+
+test "rects, lines and text" {
+    let f = Frame.new(32, 16)
+    draw_rect(mut f, 0, 0, 10, 10, 255, 0, 0, 255, .Normal)
+    assert f.get_pixel(5, 5).0 == 255
+    assert f.get_pixel(12, 5).0 == 0
+    draw_rect_outline(mut f, 12, 0, 8, 8, 0, 255, 0, 255, 1)
+    assert f.get_pixel(12, 0).1 == 255
+    assert f.get_pixel(16, 4).1 == 0
+    draw_line(mut f, 0, 15, 10, 15, 0, 0, 255, 255)
+    assert f.get_pixel(5, 15).2 == 255
+    let (tw, th) = text_size("Hi", 1)
+    assert tw == 11 && th == 7
+    draw_text(mut f, 0, 0, "A", 255, 255, 255, 255, 1)
+    assert font_column('A', 0) == 0x7E
+    assert font_column(' ', 0) == 0
+    let (tw2, th2) = text_size("A\nB", 2)
+    assert th2 == 30
+    assert tw2 == 10
+}

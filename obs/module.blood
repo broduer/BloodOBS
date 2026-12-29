@@ -1,0 +1,247 @@
+/// OBS modules/plugins (libobs/obs-module.c): the built-in modules that make
+/// up the OBS plugin set, their registered types and load state.
+namespace obs
+
+/// Metadata for one module (obs_module_t).
+pub struct ModuleInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub author: str = ""
+    pub version: str = ""
+    pub load_state: ModuleLoadState = .Enabled
+    pub sources: Vec<str> = Vec.new()
+    pub filters: Vec<str> = Vec.new()
+    pub transitions: Vec<str> = Vec.new()
+    pub encoders: Vec<str> = Vec.new()
+    pub outputs: Vec<str> = Vec.new()
+}
+
+/// Registry of OBS modules with load/unload state.
+pub struct ModuleRegistry {
+    pub modules: Vec<ModuleInfo> = Vec.new()
+}
+
+pub fn ModuleRegistry.new() -> ModuleRegistry { ModuleRegistry {} }
+
+pub fn ModuleRegistry.find_index(r: ModuleRegistry, id: str) -> Option<u64> {
+    for i in 0..r.modules.len() {
+        if r.modules[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ModuleRegistry.register(mut r: ModuleRegistry, info: ModuleInfo) -> bool {
+    if r.find_index(info.id) is .Some(_) { return false }
+    r.modules.push(info.clone())
+    true
+}
+
+pub fn ModuleRegistry.load(mut r: ModuleRegistry, id: str) -> bool {
+    match r.find_index(id) {
+        .Some(i) => {
+            r.modules[i].load_state = .Enabled
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ModuleRegistry.unload(mut r: ModuleRegistry, id: str) -> bool {
+    match r.find_index(id) {
+        .Some(i) => {
+            r.modules[i].load_state = .Disabled
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ModuleRegistry.is_loaded(r: ModuleRegistry, id: str) -> bool {
+    match r.find_index(id) {
+        .Some(i) => r.modules[i].load_state == .Enabled,
+        .None => false,
+    }
+}
+
+pub fn ModuleRegistry.get(r: ModuleRegistry, id: str) -> Option<ModuleInfo> {
+    match r.find_index(id) {
+        .Some(i) => .Some(r.modules[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ModuleRegistry.loaded_ids(r: ModuleRegistry) -> Vec<str> {
+    let out = Vec.new()
+    for m in r.modules {
+        if m.load_state == .Enabled { out.push(m.id.clone()) }
+    }
+    out
+}
+
+pub fn ModuleRegistry.count(r: ModuleRegistry) -> u64 { r.modules.len() }
+
+/// Every built-in module matching the OBS plugin layout.
+pub fn builtin_modules() -> Vec<ModuleInfo> {
+    let out = Vec.new()
+
+    let filters = ModuleInfo {
+        id: "obs-filters",
+        name: "OBS Filters",
+        description: "Crop, color correction, keying, scale, scroll, sharpness, mask, LUT, delay and audio filters",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    for info in filter_type_infos() { filters.filters.push(info.id.clone()) }
+    out.push(filters)
+
+    let transitions = ModuleInfo {
+        id: "obs-transitions",
+        name: "OBS Transitions",
+        description: "Cut, fade, fade to color, swipe, slide, stinger and wipe transitions",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    for info in transition_type_infos() { transitions.transitions.push(info.id.clone()) }
+    out.push(transitions)
+
+    let image_source = ModuleInfo {
+        id: "image-source",
+        name: "Image Source",
+        description: "Color source, image source and slideshow",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    image_source.sources.push("color_source")
+    image_source.sources.push("image_source")
+    image_source.sources.push("slideshow")
+    out.push(image_source)
+
+    let text = ModuleInfo {
+        id: "obs-text",
+        name: "OBS Text",
+        description: "Text (GDI+) source",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    text.sources.push("text_gdiplus")
+    out.push(text)
+
+    let ffmpeg = ModuleInfo {
+        id: "obs-ffmpeg",
+        name: "OBS FFmpeg",
+        description: "Media source, PCM audio encoders and file muxers (FLV, MP4, MOV, AVI, WAV, Y4M, PNG)",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    ffmpeg.sources.push("ffmpeg_source")
+    ffmpeg.sources.push("audio_file_source")
+    ffmpeg.encoders.push("ffmpeg_pcm_s16le")
+    ffmpeg.encoders.push("ffmpeg_pcm_f32le")
+    ffmpeg.outputs.push("ffmpeg_muxer")
+    out.push(ffmpeg)
+
+    let x264 = ModuleInfo {
+        id: "obs-x264",
+        name: "OBS x264",
+        description: "H.264 (I_PCM Baseline) video encoder",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    x264.encoders.push("obs_x264")
+    out.push(x264)
+
+    let outputs = ModuleInfo {
+        id: "obs-outputs",
+        name: "OBS Outputs",
+        description: "FLV, MP4, MOV, AVI, WAV, Y4M, PNG sequence, raw H.264 and null outputs plus RTMP streaming",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    for info in output_type_infos() { outputs.outputs.push(info.id.clone()) }
+    outputs.outputs.push("rtmp_output")
+    out.push(outputs)
+
+    let capture = ModuleInfo {
+        id: "win-capture",
+        name: "Windows Capture",
+        description: "Display, window and game capture (software placeholder rendering)",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    capture.sources.push("monitor_capture")
+    capture.sources.push("window_capture")
+    capture.sources.push("game_capture")
+    out.push(capture)
+
+    let rtmp = ModuleInfo {
+        id: "rtmp-services",
+        name: "RTMP Services",
+        description: "Streaming service definitions and ingest lists",
+        author: "OBS Project",
+        version: "33.0.1",
+        load_state: .Enabled,
+    }
+    out.push(rtmp)
+
+    let ws = ModuleInfo {
+        id: "obs-websocket",
+        name: "OBS WebSocket",
+        description: "WebSocket v5 remote control protocol server",
+        author: "OBS Project",
+        version: "5.5.0",
+        load_state: .Enabled,
+    }
+    out.push(ws)
+
+    let core = ModuleInfo {
+        id: "bloodobs-core",
+        name: "BloodOBS Core",
+        description: "Scene/group sources, test pattern source and audio tone source",
+        author: "BloodOBS",
+        version: "0.1.0",
+        load_state: .Enabled,
+    }
+    core.sources.push("scene")
+    core.sources.push("group")
+    core.sources.push("test_pattern")
+    core.sources.push("tone_source")
+    out.push(core)
+
+    out
+}
+
+/// Register every built-in module.
+pub fn ModuleRegistry.load_builtins(mut r: ModuleRegistry) {
+    for m in builtin_modules() { let _ = r.register(m) }
+}
+
+test "module registry load, unload and builtins" {
+    let r = ModuleRegistry.new()
+    r.load_builtins()
+    assert r.count() == 11
+    assert r.is_loaded("obs-filters")
+    let f = r.get("obs-filters") ?? ModuleInfo {}
+    assert f.filters.len() == 27
+    assert f.filters.contains("crop_filter")
+    let t = r.get("obs-transitions") ?? ModuleInfo {}
+    assert t.transitions.len() == 7
+    assert r.unload("obs-text")
+    assert !r.is_loaded("obs-text")
+    assert r.loaded_ids().len() == 10
+    assert r.load("obs-text")
+    assert r.loaded_ids().len() == 11
+    assert !r.load("does-not-exist")
+    let core = r.get("bloodobs-core") ?? ModuleInfo {}
+    assert core.sources.len() == 4
+    let out = r.get("obs-outputs") ?? ModuleInfo {}
+    assert out.outputs.contains("flv_output") && out.outputs.contains("rtmp_output")
+}

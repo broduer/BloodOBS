@@ -1,0 +1,278 @@
+/// Source model mirroring obs_source_t (libobs/obs-source.c): registered types,
+/// per-source settings/audio/filter state and source lifecycle fields.
+namespace obs
+
+/// Registry metadata for a source, filter or transition type (obs_source_info subset).
+pub struct SourceTypeInfo {
+    pub id: str
+    pub name: str
+    pub kind: SourceType = .Input
+    pub output_flags: u32 = 0
+    pub caps: u32 = 0
+}
+
+/// Registry of all known source/filter/transition types.
+pub struct SourceRegistry {
+    pub types: Vec<SourceTypeInfo> = Vec.new()
+}
+
+pub fn SourceRegistry.new() -> SourceRegistry { SourceRegistry {} }
+
+pub fn SourceRegistry.has(r: SourceRegistry, id: str) -> bool {
+    for t in r.types {
+        if t.id == id { return true }
+    }
+    false
+}
+
+pub fn SourceRegistry.register(mut r: SourceRegistry, info: SourceTypeInfo) {
+    if !r.has(info.id) { r.types.push(info.clone()) }
+}
+
+pub fn SourceRegistry.get_view(r: SourceRegistry, id: str) -> Option<SourceTypeInfo> {
+    for t in r.types {
+        if t.id == id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+pub fn SourceRegistry.ids(r: SourceRegistry) -> Vec<str> {
+    let out = Vec.new()
+    for t in r.types { out.push(t.id.clone()) }
+    out
+}
+
+pub fn SourceRegistry.by_kind(r: SourceRegistry, kind: SourceType) -> Vec<SourceTypeInfo> {
+    let out = Vec.new()
+    for t in r.types {
+        if t.kind == kind { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn SourceRegistry.len(r: SourceRegistry) -> u64 { r.types.len() }
+
+/// Kind-specific configuration for a source. Runtime assets (decoded frames,
+/// audio clips, playback positions) live on `Source`.
+pub enum SourceKind {
+    None
+    Color { color: u32, width: u32, height: u32 }
+    Image { path: str, unload: bool, linear_alpha: bool }
+    Text {
+        text: str
+        font: str
+        font_size: u32
+        color: u32
+        outline: bool
+        outline_color: u32
+        outline_size: u32
+        align: TextAlign
+        valign: TextVAlign
+        gradient: bool
+        gradient_color: u32
+        scale: u32
+    }
+    Slideshow { dir: str, interval_ms: u64, loop_play: bool, crossfade: bool, random: bool }
+    Media { path: str, loop_play: bool, speed: f32, restart_on_activate: bool }
+    TestPattern { pattern: PatternKind, width: u32, height: u32, seed: u32, animate: bool }
+    Capture { mode: CaptureMode, monitor: u32, title: str, cursor: bool }
+    Tone { frequency: f32, volume: f32, waveform: Waveform }
+    AudioFile { path: str, loop_play: bool, speed: f32 }
+    Scene { }
+    Group { }
+}
+
+/// A source instance (obs_source_t).
+pub struct Source {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub uuid: str = ""
+    pub source_type: str = ""
+    pub kind: SourceKind = .None
+    pub settings: Data = Data.new()
+    pub enabled: bool = true
+    pub active: bool = false
+    pub visible: bool = true
+    pub muted: bool = false
+    pub volume_db: f32 = 0.0
+    pub balance: f32 = 0.5
+    pub sync_offset_ms: i64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub filters: Vec<Filter> = Vec.new()
+    pub monitor_type: MonitorType = .None
+    pub audio_active: bool = false
+    pub loaded_image: Option<Frame> = .None
+    pub loaded_frames: Vec<Frame> = Vec.new()
+    pub loaded_audio: Option<AudioBuffer> = .None
+    pub slide_index: u64 = 0
+    pub slide_elapsed_ms: u64 = 0
+    pub slide_files: Vec<str> = Vec.new()
+    pub media_fps: f32 = 30.0
+    pub media_index: u64 = 0
+    pub media_elapsed_ms: f32 = 0.0
+    pub audio_pos: u64 = 0
+    pub audio_playing: bool = false
+    pub tone_phase: f64 = 0.0
+    pub pattern_tick: u64 = 0
+    pub next_filter_id: u64 = 1
+}
+
+pub fn Source.new(id: u64, name: str, source_type: str) -> Source {
+    Source { id, name: name.clone(), uuid: "", source_type: source_type.clone(), kind: .None }
+}
+
+pub fn Source.set_name(mut s: Source, name: str) { s.name = name.clone() }
+
+pub fn Source.set_visible(mut s: Source, visible: bool) { s.visible = visible }
+
+pub fn Source.set_enabled(mut s: Source, enabled: bool) { s.enabled = enabled }
+
+pub fn Source.set_muted(mut s: Source, muted: bool) { s.muted = muted }
+
+pub fn Source.set_volume_db(mut s: Source, db: f32) { s.volume_db = db }
+
+pub fn Source.set_volume_mul(mut s: Source, mul: f32) { s.volume_db = mul_to_db(mul) }
+
+pub fn Source.set_balance(mut s: Source, balance: f32) { s.balance = balance.clamp(0.0, 1.0) }
+
+pub fn Source.set_sync_offset(mut s: Source, ms: i64) { s.sync_offset_ms = ms }
+
+pub fn Source.set_monitor_type(mut s: Source, m: MonitorType) { s.monitor_type = m }
+
+/// Linear gain after mute and volume (obs_source_get_volume semantics).
+pub fn Source.volume_mul(s: Source) -> f32 {
+    if s.muted { 0.0 } else { db_to_mul(s.volume_db) }
+}
+
+/// Stereo balance gains (left, right); balance 0.5 is centered.
+pub fn Source.balance_gains(s: Source) -> (f32, f32) {
+    let b = s.balance.clamp(0.0, 1.0)
+    if b < 0.5 { (1.0, b * 2.0) }
+    else if b > 0.5 { ((1.0 - b) * 2.0, 1.0) }
+    else { (1.0, 1.0) }
+}
+
+pub fn Source.has_audio(s: Source) -> bool {
+    match s.source_type {
+        "color_source" | "image_source" | "text_gdiplus" | "text_ft2_source" | "slideshow" | "test_pattern" => false,
+        "scene" | "group" => true,
+        _ => match s.kind {
+            .Tone { .. } | .AudioFile { .. } | .Scene { } | .Group { } => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn Source.has_video(s: Source) -> bool {
+    match s.kind {
+        .Tone { .. } | .AudioFile { .. } => false,
+        _ => true,
+    }
+}
+
+/// Add a filter to a source; returns the new filter id.
+pub fn Source.add_filter(mut s: Source, filter_type: str, name: str, settings: Data) -> u64 {
+    let id = s.next_filter_id
+    s.next_filter_id += 1
+    let f = make_filter(id, name, filter_type, settings)
+    s.filters.push(f)
+    id
+}
+
+pub fn Source.find_filter_index(s: Source, filter_id: u64) -> Option<u64> {
+    for i in 0..s.filters.len() {
+        if s.filters[i].id == filter_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Source.get_filter(s: Source, filter_id: u64) -> Option<Filter> {
+    match s.find_filter_index(filter_id) {
+        .Some(i) => .Some(s.filters[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn Source.remove_filter(mut s: Source, filter_id: u64) -> bool {
+    match s.find_filter_index(filter_id) {
+        .Some(i) => {
+            let _ = s.filters.remove(i) ?? make_filter(0, "", "none", Data.new())
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn Source.set_filter_enabled(mut s: Source, filter_id: u64, enabled: bool) -> bool {
+    match s.find_filter_index(filter_id) {
+        .Some(i) => {
+            s.filters[i].enabled = enabled
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn Source.update_filter_settings(mut s: Source, filter_id: u64, settings: Data) -> bool {
+    match s.find_filter_index(filter_id) {
+        .Some(i) => {
+            let ft = s.filters[i].filter_type.clone()
+            let name = s.filters[i].name.clone()
+            let enabled = s.filters[i].enabled
+            let f = make_filter(filter_id, name, ft, settings)
+            f.enabled = enabled
+            s.filters[i] = f
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Move a filter up/down/top/bottom in the chain (order matters: first applied first).
+pub fn Source.move_filter(mut s: Source, filter_id: u64, movement: OrderMovement) -> bool {
+    match s.find_filter_index(filter_id) {
+        .Some(i) => {
+            let last = s.filters.len() - 1
+            let target: u64 = match movement {
+                .Up => if i + 1 > last { last } else { i + 1 },
+                .Down => if i == 0 { 0 } else { i - 1 },
+                .Top => last,
+                .Bottom => 0,
+            }
+            if target == i { return true }
+            let f = s.filters.remove(i) ?? make_filter(0, "", "none", Data.new())
+            let at = if target > i { target } else { target }
+            s.filters.insert(at, move f) ?? ()
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn Source.filter_count(s: Source) -> u64 { s.filters.len() }
+
+test "source volume, balance and filters" {
+    let s = Source.new(1, "Mic", "tone_source")
+    assert s.volume_mul() == 1.0
+    s.set_volume_db(-6.0206)
+    assert (s.volume_mul() - 0.5).abs() < 0.001
+    s.set_muted(true)
+    assert s.volume_mul() == 0.0
+    s.set_muted(false)
+    s.set_balance(0.0)
+    let (l, r) = s.balance_gains()
+    assert l == 1.0 && r == 0.0
+    s.set_balance(0.5)
+    let (l2, r2) = s.balance_gains()
+    assert l2 == 1.0 && r2 == 1.0
+    let d = Data.new()
+    d.set_double("db", -3.0)
+    let id = s.add_filter("gain_filter", "Gain", d)
+    assert s.filter_count() == 1 && id == 1
+    assert s.set_filter_enabled(id, false)
+    let f = s.get_filter(id) ?? make_filter(0, "", "none", Data.new())
+    assert !f.enabled && f.kind == .Gain
+    assert s.remove_filter(id)
+    assert s.filter_count() == 0
+}

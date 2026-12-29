@@ -1,0 +1,206 @@
+/// Signal hub mirroring libobs/obs-signal.c: named events with an object id and
+/// an `obs_data_t`-style parameter bag. Handlers are plain function pointers and
+/// every emitted event is kept in a bounded log for tooling and tests.
+namespace obs
+
+pub const SIGNAL_SOURCE_CREATE: str = "create"
+pub const SIGNAL_SOURCE_DESTROY: str = "destroy"
+pub const SIGNAL_SOURCE_UPDATE: str = "update"
+pub const SIGNAL_SOURCE_SAVE: str = "save"
+pub const SIGNAL_SOURCE_LOAD: str = "load"
+pub const SIGNAL_SOURCE_ACTIVATE: str = "activate"
+pub const SIGNAL_SOURCE_DEACTIVATE: str = "deactivate"
+pub const SIGNAL_SOURCE_SHOW: str = "show"
+pub const SIGNAL_SOURCE_HIDE: str = "hide"
+pub const SIGNAL_SOURCE_RENAME: str = "rename"
+pub const SIGNAL_SOURCE_VOLUME: str = "volume"
+pub const SIGNAL_SOURCE_MUTE: str = "mute"
+pub const SIGNAL_SOURCE_AUDIO_SYNC_OFFSET: str = "audio_sync_offset"
+pub const SIGNAL_SOURCE_AUDIO_ACTIVE: str = "audio_activate"
+pub const SIGNAL_SOURCE_AUDIO_INACTIVE: str = "audio_deactivate"
+pub const SIGNAL_SOURCE_FILTER_ADD: str = "filter_add"
+pub const SIGNAL_SOURCE_FILTER_REMOVE: str = "filter_remove"
+pub const SIGNAL_SOURCE_FILTER_REORDER: str = "filter_reorder"
+pub const SIGNAL_SOURCE_FILTER_ENABLE: str = "filter_enable"
+pub const SIGNAL_SCENE_ITEM_ADD: str = "item_add"
+pub const SIGNAL_SCENE_ITEM_REMOVE: str = "item_remove"
+pub const SIGNAL_SCENE_ITEM_SELECT: str = "select"
+pub const SIGNAL_SCENE_ITEM_DESELECT: str = "deselect"
+pub const SIGNAL_SCENE_ITEM_TRANSFORM: str = "item_transform"
+pub const SIGNAL_SCENE_ITEM_ORDER: str = "order"
+pub const SIGNAL_SCENE_ITEM_VISIBLE: str = "item_visible"
+pub const SIGNAL_SCENE_ITEM_LOCKED: str = "item_locked"
+pub const SIGNAL_SCENE_ITEM_ENABLE: str = "item_enable"
+pub const SIGNAL_SCENE_REFRESH: str = "refresh"
+pub const SIGNAL_SCENE_LIST_CHANGED: str = "scene_list_changed"
+pub const SIGNAL_TRANSITION_START: str = "transition_start"
+pub const SIGNAL_TRANSITION_STOP: str = "transition_stop"
+pub const SIGNAL_TRANSITION_DURATION: str = "transition_duration"
+pub const SIGNAL_TRANSITION_FIXED_DURATION: str = "transition_fixed_duration"
+pub const SIGNAL_OUTPUT_START: str = "start"
+pub const SIGNAL_OUTPUT_STOP: str = "stop"
+pub const SIGNAL_OUTPUT_STARTING: str = "starting"
+pub const SIGNAL_OUTPUT_STOPPING: str = "stopping"
+pub const SIGNAL_OUTPUT_RECONNECT: str = "reconnect"
+pub const SIGNAL_OUTPUT_RECONNECT_SUCCESS: str = "reconnect_success"
+pub const SIGNAL_OUTPUT_PAUSE: str = "pause"
+pub const SIGNAL_OUTPUT_UNPAUSE: str = "unpause"
+pub const SIGNAL_RECORD_START: str = "record_start"
+pub const SIGNAL_RECORD_STOP: str = "record_stop"
+pub const SIGNAL_STREAM_START: str = "stream_start"
+pub const SIGNAL_STREAM_STOP: str = "stream_stop"
+pub const SIGNAL_REPLAY_START: str = "replay_start"
+pub const SIGNAL_REPLAY_STOP: str = "replay_stop"
+pub const SIGNAL_REPLAY_SAVED: str = "replay_saved"
+pub const SIGNAL_ENCODER_START: str = "encoder_start"
+pub const SIGNAL_ENCODER_STOP: str = "encoder_stop"
+pub const SIGNAL_HOTKEY_TRIGGERED: str = "hotkey_triggered"
+pub const SIGNAL_PROGRAM_SCENE_CHANGED: str = "program_scene_changed"
+pub const SIGNAL_PREVIEW_SCENE_CHANGED: str = "preview_scene_changed"
+pub const SIGNAL_STUDIO_MODE_CHANGED: str = "studio_mode_changed"
+pub const SIGNAL_PROFILE_CHANGED: str = "profile_changed"
+pub const SIGNAL_SCENE_COLLECTION_CHANGED: str = "scene_collection_changed"
+
+/// One signal emission.
+pub struct SignalEvent {
+    pub name: str
+    pub target: u64
+    pub params: Data
+}
+
+pub fn SignalEvent.new(name: str, target: u64, params: Data) -> SignalEvent {
+    SignalEvent { name: name.clone(), target, params: params.clone() }
+}
+
+pub fn SignalEvent.param_string(e: SignalEvent, key: str) -> str {
+    e.params.get_string(key)
+}
+
+/// A registered signal callback (no captures, matching C function pointers).
+pub struct SignalHandler {
+    pub id: u64
+    pub name: str
+    pub callback: fn(SignalEvent)
+}
+
+/// Signal dispatcher and event log.
+pub struct SignalHub {
+    pub handlers: Vec<SignalHandler> = Vec.new()
+    pub log: Vec<SignalEvent> = Vec.new()
+    pub next_id: u64 = 1
+    pub log_limit: u64 = 4096
+}
+
+pub fn SignalHub.new() -> SignalHub { SignalHub {} }
+
+/// Connect a handler to a signal name; returns the handler id.
+pub fn SignalHub.connect(mut h: SignalHub, name: str, callback: fn(SignalEvent)) -> u64 {
+    let id = h.next_id
+    h.next_id += 1
+    h.handlers.push(SignalHandler { id, name: name.clone(), callback })
+    id
+}
+
+pub fn SignalHub.disconnect(mut h: SignalHub, id: u64) -> bool {
+    for i in 0..h.handlers.len() {
+        if h.handlers[i].id == id {
+            let _ = h.handlers.remove(i) ?? SignalHandler { id: 0, name: "", callback: noop_handler }
+            return true
+        }
+    }
+    false
+}
+
+pub fn noop_handler(_e: SignalEvent) {}
+
+/// Emit a signal: record it and call every matching handler.
+pub fn SignalHub.emit(mut h: SignalHub, name: str, target: u64, params: Data) {
+    let ev = SignalEvent { name: name.clone(), target, params: params.clone() }
+    h.log.push(ev.clone())
+    if h.log.len() > h.log_limit {
+        let _ = h.log.remove(0) ?? SignalEvent { name: "", target: 0, params: Data.new() }
+    }
+    for i in 0..h.handlers.len() {
+        if h.handlers[i].name == name {
+            let cb = h.handlers[i].callback
+            cb(ev.clone())
+        }
+    }
+}
+
+/// Emit a signal without parameters.
+pub fn SignalHub.emit_simple(mut h: SignalHub, name: str, target: u64) {
+    h.emit(name, target, Data.new())
+}
+
+/// Emit a signal carrying one integer parameter.
+pub fn SignalHub.emit_int(mut h: SignalHub, name: str, target: u64, key: str, value: i64) {
+    let d = Data.new()
+    d.set_int(key, value)
+    h.emit(name, target, d)
+}
+
+/// Emit a signal carrying one string parameter.
+pub fn SignalHub.emit_string(mut h: SignalHub, name: str, target: u64, key: str, value: str) {
+    let d = Data.new()
+    d.set_string(key, value)
+    h.emit(name, target, d)
+}
+
+/// Count logged events with this name (optionally for one target when target != 0).
+pub fn SignalHub.count(h: SignalHub, name: str, target: u64) -> u64 {
+    let n = 0
+    for e in h.log {
+        if e.name == name && (target == 0 || e.target == target) { n += 1 }
+    }
+    n
+}
+
+/// Return the most recent logged event with this name.
+pub fn SignalHub.last(h: SignalHub, name: str) -> Option<SignalEvent> {
+    let i = h.log.len()
+    while i > 0 {
+        i -= 1
+        if h.log[i].name == name { return .Some(h.log[i].clone()) }
+    }
+    .None
+}
+
+/// Return all logged events with this name.
+pub fn SignalHub.events_named(h: SignalHub, name: str) -> Vec<SignalEvent> {
+    let out = Vec.new()
+    for e in h.log {
+        if e.name == name { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn SignalHub.clear_log(mut h: SignalHub) { h.log.clear() }
+
+test "signal log and emit helpers" {
+    let hub = SignalHub.new()
+    hub.emit_simple(SIGNAL_SOURCE_CREATE, 7)
+    hub.emit_int(SIGNAL_SOURCE_VOLUME, 7, "volume", 1)
+    hub.emit_string(SIGNAL_SOURCE_RENAME, 7, "new_name", "Color")
+    assert hub.log.len() == 3
+    assert hub.count(SIGNAL_SOURCE_CREATE, 0) == 1
+    assert hub.count(SIGNAL_SOURCE_VOLUME, 7) == 1
+    assert hub.count(SIGNAL_SOURCE_VOLUME, 8) == 0
+    let last = hub.last(SIGNAL_SOURCE_RENAME)
+    assert last is .Some(e) && e.params.get_string("new_name") == "Color"
+    assert hub.events_named(SIGNAL_SOURCE_CREATE).len() == 1
+    hub.clear_log()
+    assert hub.log.len() == 0
+}
+
+test "signal handler connect and disconnect" {
+    let hub = SignalHub.new()
+    let id = hub.connect(SIGNAL_OUTPUT_START, noop_handler)
+    assert id == 1
+    assert hub.handlers.len() == 1
+    hub.emit_simple(SIGNAL_OUTPUT_START, 3)
+    assert hub.count(SIGNAL_OUTPUT_START, 0) == 1
+    assert hub.disconnect(id)
+    assert !hub.disconnect(id)
+    assert hub.handlers.len() == 0
+}

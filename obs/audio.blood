@@ -1,0 +1,531 @@
+/// Audio pipeline: planar float buffers, format conversion, remixing,
+/// resampling, mixing, meters and OBS fader curves (obs-audio-controls.c).
+namespace obs
+
+pub const PI: f64 = 3.141592653589793
+pub const FADER_MIN_DB: f32 = -100.0
+pub const FADER_MAX_DB: f32 = 0.0
+
+/// Fader curve type (obs_fader_type).
+@derive(Copy, Eq, Show)
+pub enum FaderType {
+    Cubic
+    Iec
+    Logarithmic
+}
+
+/// A planar float audio buffer. `data[channel][frame]` is in [-1, 1].
+pub struct AudioBuffer {
+    pub sample_rate: u32 = 48000
+    pub speakers: SpeakerLayout = .Stereo
+    pub frames: u32 = 0
+    pub data: Vec<Vec<f32>> = Vec.new()
+}
+
+pub fn AudioBuffer.new(sample_rate: u32, speakers: SpeakerLayout, frames: u32) -> AudioBuffer {
+    let ch = speaker_channels(speakers).to_u64()
+    let data = Vec.with_capacity<Vec<f32>>(ch)
+    for _ in 0..ch {
+        data.push(Vec.filled<f32>(frames.to_u64(), 0.0))
+    }
+    AudioBuffer { sample_rate, speakers, frames, data }
+}
+
+pub fn AudioBuffer.channels(b: AudioBuffer) -> u64 { b.data.len() }
+
+pub fn AudioBuffer.is_empty(b: AudioBuffer) -> bool { b.frames == 0 }
+
+/// Interleaved float samples in [-1, 1] to a planar buffer.
+pub fn AudioBuffer.from_interleaved_f32(
+    sample_rate: u32,
+    speakers: SpeakerLayout,
+    samples: [f32],
+) -> AudioBuffer {
+    let ch = speaker_channels(speakers).to_u64()
+    if ch == 0 { return AudioBuffer { sample_rate, speakers, frames: 0, data: Vec.new() } }
+    let frames = samples.len() / ch
+    let b = AudioBuffer.new(sample_rate, speakers, frames.to_u32())
+    for c in 0..ch {
+        for i in 0..frames {
+            b.data[c][i] = samples[i * ch + c]
+        }
+    }
+    b
+}
+
+/// Interleaved 16-bit little-endian PCM to a planar buffer.
+pub fn AudioBuffer.from_interleaved_s16(
+    sample_rate: u32,
+    speakers: SpeakerLayout,
+    bytes: [u8],
+) -> AudioBuffer {
+    let ch = speaker_channels(speakers).to_u64()
+    if ch == 0 { return AudioBuffer { sample_rate, speakers, frames: 0, data: Vec.new() } }
+    let total = bytes.len() / 2
+    let frames = total / ch
+    let b = AudioBuffer.new(sample_rate, speakers, frames.to_u32())
+    for i in 0..frames {
+        for c in 0..ch {
+            let v = std.bytes.load_i16_le(bytes, (i * ch + c) * 2)
+            b.data[c][i] = v.to_f32() / 32768.0
+        }
+    }
+    b
+}
+
+/// Interleaved 32-bit float little-endian bytes to a planar buffer.
+pub fn AudioBuffer.from_interleaved_f32_bytes(
+    sample_rate: u32,
+    speakers: SpeakerLayout,
+    bytes: [u8],
+) -> AudioBuffer {
+    let ch = speaker_channels(speakers).to_u64()
+    if ch == 0 { return AudioBuffer { sample_rate, speakers, frames: 0, data: Vec.new() } }
+    let total = bytes.len() / 4
+    let frames = total / ch
+    let b = AudioBuffer.new(sample_rate, speakers, frames.to_u32())
+    for i in 0..frames {
+        for c in 0..ch {
+            let bits = std.bytes.load_u32_le(bytes, (i * ch + c) * 4)
+            b.data[c][i] = std.f32.from_bits(bits)
+        }
+    }
+    b
+}
+
+/// Interleaved 16-bit little-endian PCM bytes.
+pub fn AudioBuffer.to_packed_s16(b: AudioBuffer) -> Vec<u8> {
+    let ch = b.data.len()
+    let out = Vec.with_capacity<u8>(b.frames.to_u64() * ch * 2)
+    for i in 0..b.frames.to_u64() {
+        for c in 0..ch {
+            let x = b.data[c][i].clamp(-1.0, 1.0)
+            let s = (x * 32767.0).to_i32()
+            let u = s.to_u16()
+            out.push((u & 0xff).to_u8())
+            out.push((u >> 8).to_u8())
+        }
+    }
+    out
+}
+
+/// Interleaved 24-bit little-endian PCM bytes.
+pub fn AudioBuffer.to_packed_s24(b: AudioBuffer) -> Vec<u8> {
+    let ch = b.data.len()
+    let out = Vec.with_capacity<u8>(b.frames.to_u64() * ch * 3)
+    for i in 0..b.frames.to_u64() {
+        for c in 0..ch {
+            let x = b.data[c][i].clamp(-1.0, 1.0)
+            let s = (x * 8388607.0).to_i32()
+            out.push((s & 0xff).to_u8())
+            out.push(((s >> 8) & 0xff).to_u8())
+            out.push(((s >> 16) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+/// Interleaved 32-bit little-endian PCM bytes.
+pub fn AudioBuffer.to_packed_s32(b: AudioBuffer) -> Vec<u8> {
+    let ch = b.data.len()
+    let out = Vec.with_capacity<u8>(b.frames.to_u64() * ch * 4)
+    for i in 0..b.frames.to_u64() {
+        for c in 0..ch {
+            let x = b.data[c][i].clamp(-1.0, 1.0)
+            let s = (x * 2147483647.0).to_i32()
+            let u = s.to_u32()
+            out.push((u & 0xff).to_u8())
+            out.push(((u >> 8) & 0xff).to_u8())
+            out.push(((u >> 16) & 0xff).to_u8())
+            out.push(((u >> 24) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+/// Interleaved 32-bit float little-endian bytes.
+pub fn AudioBuffer.to_packed_f32(b: AudioBuffer) -> Vec<u8> {
+    let ch = b.data.len()
+    let out = Vec.with_capacity<u8>(b.frames.to_u64() * ch * 4)
+    for i in 0..b.frames.to_u64() {
+        for c in 0..ch {
+            let bits = b.data[c][i].to_bits()
+            out.push((bits & 0xff).to_u8())
+            out.push(((bits >> 8) & 0xff).to_u8())
+            out.push(((bits >> 16) & 0xff).to_u8())
+            out.push(((bits >> 24) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+/// Interleaved unsigned 8-bit PCM bytes.
+pub fn AudioBuffer.to_packed_u8(b: AudioBuffer) -> Vec<u8> {
+    let ch = b.data.len()
+    let out = Vec.with_capacity<u8>(b.frames.to_u64() * ch)
+    for i in 0..b.frames.to_u64() {
+        for c in 0..ch {
+            let x = b.data[c][i].clamp(-1.0, 1.0)
+            let v = (x * 127.0 + 128.0).clamp(0.0, 255.0).to_u8()
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Change the channel layout (upmix/downmix) without resampling.
+pub fn AudioBuffer.remix(b: AudioBuffer, to: SpeakerLayout) -> AudioBuffer {
+    if b.speakers == to { return b.clone() }
+    let out_ch = speaker_channels(to).to_u64()
+    let out = AudioBuffer.new(b.sample_rate, to, b.frames)
+    if out_ch == 0 { return out }
+    let in_ch = b.data.len()
+    if in_ch == 0 { return out }
+    let n = b.frames.to_u64()
+    let k: f32 = 0.70710677
+    if out_ch == 1 {
+        let inv = 1.0 / in_ch.to_f32()
+        for i in 0..n {
+            let s = 0.0
+            for c in 0..in_ch { s += b.data[c][i] }
+            out.data[0][i] = s * inv
+        }
+    } else if out_ch == 2 {
+        if in_ch == 1 {
+            for i in 0..n {
+                let s = b.data[0][i]
+                out.data[0][i] = s
+                out.data[1][i] = s
+            }
+        } else if in_ch >= 6 {
+            for i in 0..n {
+                let fc = b.data[2][i]
+                out.data[0][i] = b.data[0][i] + k * (fc + b.data[4][i])
+                out.data[1][i] = b.data[1][i] + k * (fc + b.data[5][i])
+            }
+        } else {
+            for i in 0..n {
+                out.data[0][i] = b.data[0][i]
+                out.data[1][i] = b.data[1][i]
+            }
+        }
+    } else {
+        if in_ch == 1 {
+            for i in 0..n {
+                let s = b.data[0][i]
+                out.data[0][i] = s
+                if out_ch > 1 { out.data[1][i] = s }
+            }
+        } else {
+            let copy_ch = if in_ch < out_ch { in_ch } else { out_ch }
+            for c in 0..copy_ch {
+                for i in 0..n { out.data[c][i] = b.data[c][i] }
+            }
+        }
+    }
+    out
+}
+
+/// Resample with linear interpolation to `to_rate`.
+pub fn AudioBuffer.resample(b: AudioBuffer, to_rate: u32) -> AudioBuffer {
+    if b.sample_rate == to_rate { return b.clone() }
+    if b.frames == 0 || b.sample_rate == 0 {
+        return AudioBuffer { sample_rate: to_rate, speakers: b.speakers, frames: 0, data: b.data.clone() }
+    }
+    let ratio = to_rate.to_f64() / b.sample_rate.to_f64()
+    let out_frames = (b.frames.to_f64() * ratio).round().to_u64()
+    if out_frames == 0 {
+        return AudioBuffer.new(to_rate, b.speakers, 0)
+    }
+    let out = AudioBuffer.new(to_rate, b.speakers, out_frames.to_u32())
+    let step = b.sample_rate.to_f64() / to_rate.to_f64()
+    let last = b.frames.to_u64() - 1
+    let ch = b.data.len()
+    for i in 0..out_frames {
+        let pos = i.to_f64() * step
+        let i0 = pos.floor().to_u64()
+        let frac = (pos - i0.to_f64()).to_f32()
+        let a = if i0 > last { last } else { i0 }
+        let c = if a + 1 > last { last } else { a + 1 }
+        for ch_i in 0..ch {
+            let s0 = b.data[ch_i][a]
+            let s1 = b.data[ch_i][c]
+            out.data[ch_i][i] = s0 + (s1 - s0) * frac
+        }
+    }
+    out
+}
+
+/// Convert to a sample rate and speaker layout.
+pub fn AudioBuffer.convert(b: AudioBuffer, sample_rate: u32, speakers: SpeakerLayout) -> AudioBuffer {
+    let mixed = b.remix(speakers)
+    mixed.resample(sample_rate)
+}
+
+/// Multiply every sample by `gain` in place.
+pub fn AudioBuffer.apply_gain(mut b: AudioBuffer, gain: f32) {
+    for c in 0..b.data.len() {
+        for i in 0..b.frames.to_u64() {
+            b.data[c][i] *= gain
+        }
+    }
+}
+
+/// Return a gained copy.
+pub fn AudioBuffer.gain(b: AudioBuffer, g: f32) -> AudioBuffer {
+    let out = b.clone()
+    out.apply_gain(g)
+    out
+}
+
+/// Mix `src` into `dst` starting at `start_frame`, converting format first.
+/// Samples beyond `dst` are discarded (no clipping protection; call clamp if needed).
+pub fn AudioBuffer.mix_into(
+    mut dst: AudioBuffer,
+    src: AudioBuffer,
+    start_frame: u64,
+    gain: f32,
+) {
+    if src.frames == 0 || dst.frames == 0 { return }
+    let conv = if src.sample_rate == dst.sample_rate && src.speakers == dst.speakers {
+        src.clone()
+    } else {
+        src.convert(dst.sample_rate, dst.speakers)
+    }
+    let ch = dst.data.len()
+    let n = conv.frames.to_u64()
+    let total = dst.frames.to_u64()
+    for c in 0..ch {
+        for i in 0..n {
+            let at = start_frame + i
+            if at >= total { break }
+            dst.data[c][at] += conv.data[c][i] * gain
+        }
+    }
+}
+
+/// Clamp all samples to [-1, 1] (obs_audio_data soft limiter).
+pub fn AudioBuffer.clamp(mut b: AudioBuffer) {
+    for c in 0..b.data.len() {
+        for i in 0..b.frames.to_u64() {
+            b.data[c][i] = b.data[c][i].clamp(-1.0, 1.0)
+        }
+    }
+}
+
+/// Peak absolute sample across channels.
+pub fn AudioBuffer.peak(b: AudioBuffer) -> f32 {
+    let p: f32 = 0.0
+    for c in 0..b.data.len() {
+        for i in 0..b.frames.to_u64() {
+            let v = b.data[c][i].abs()
+            if v > p { p = v }
+        }
+    }
+    p
+}
+
+/// Root-mean-square across all samples.
+pub fn AudioBuffer.rms(b: AudioBuffer) -> f32 {
+    let ch = b.data.len()
+    let n = b.frames.to_u64()
+    if ch == 0 || n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for c in 0..ch {
+        for i in 0..n {
+            let v = b.data[c][i].to_f64()
+            sum += v * v
+        }
+    }
+    (sum / (ch * n).to_f64()).sqrt().to_f32()
+}
+
+pub fn AudioBuffer.peak_db(b: AudioBuffer) -> f32 { mul_to_db(b.peak()) }
+pub fn AudioBuffer.rms_db(b: AudioBuffer) -> f32 { mul_to_db(b.rms()) }
+
+/// Linear amplitude to decibels (media-io/audio-math.h mul_to_db).
+pub fn mul_to_db(mul: f32) -> f32 {
+    if mul == 0.0 { std.f32.NEG_INFINITY }
+    else { 20.0 * mul.log10() }
+}
+
+/// Decibels to linear amplitude (media-io/audio-math.h db_to_mul).
+pub fn db_to_mul(db: f32) -> f32 {
+    if std.f32.is_finite(db) {
+        let ten: f32 = 10.0
+        ten.pow(db / 20.0)
+    } else { 0.0 }
+}
+
+/// Fader deflection [0, 1] to decibels (obs_fader_deflection_to_db).
+pub fn fader_def_to_db(def: f32, kind: FaderType) -> f32 {
+    match kind {
+        .Cubic => {
+            if def == 1.0 { 0.0 }
+            else if def <= 0.0 { -120.0 }
+            else { mul_to_db(def * def * def) }
+        },
+        .Iec => {
+            if def == 1.0 { 0.0 }
+            else if def <= 0.0 { -120.0 }
+            else if def >= 0.75 { (def - 1.0) / 0.25 * 9.0 }
+            else if def >= 0.5 { (def - 0.75) / 0.25 * 11.0 - 9.0 }
+            else if def >= 0.3 { (def - 0.5) / 0.2 * 10.0 - 20.0 }
+            else if def >= 0.15 { (def - 0.3) / 0.15 * 10.0 - 30.0 }
+            else if def >= 0.075 { (def - 0.15) / 0.075 * 10.0 - 40.0 }
+            else if def >= 0.025 { (def - 0.075) / 0.05 * 10.0 - 50.0 }
+            else if def >= 0.001 { (def - 0.025) / 0.025 * 90.0 - 60.0 }
+            else { -120.0 }
+        },
+        .Logarithmic => {
+            if def >= 1.0 { 0.0f32 }
+            else if def <= 0.0 { -120.0f32 }
+            else {
+                let base: f32 = 102.0 / 6.0
+                -102.0 * base.pow(-def) + 6.0
+            }
+        },
+    }
+}
+
+/// Decibels to fader deflection [0, 1] (obs_fader_db_to_deflection).
+pub fn fader_db_to_def(db: f32, kind: FaderType) -> f32 {
+    if db >= 0.0 { return 1.0 }
+    if db <= -120.0 { return 0.0 }
+    match kind {
+        .Cubic => {
+            let lin = db_to_mul(db)
+            if lin <= 0.0 { 0.0 } else { lin.pow(0.33333334) }
+        },
+        .Iec => {
+            if db >= -9.0 { (db + 9.0) / 9.0 * 0.25 + 0.75 }
+            else if db >= -20.0 { (db + 20.0) / 11.0 * 0.25 + 0.5 }
+            else if db >= -30.0 { (db + 30.0) / 10.0 * 0.2 + 0.3 }
+            else if db >= -40.0 { (db + 40.0) / 10.0 * 0.15 + 0.15 }
+            else if db >= -50.0 { (db + 50.0) / 10.0 * 0.075 + 0.075 }
+            else if db >= -60.0 { (db + 60.0) / 10.0 * 0.05 + 0.025 }
+            else if db >= -114.0 { (db + 150.0) / 90.0 * 0.025 }
+            else { 0.0 }
+        },
+        .Logarithmic => {
+            if db <= -96.0 { 0.0f32 }
+            else {
+                let six: f32 = 6.0
+                let hundred_two: f32 = 102.0
+                let a = -(-db + six).log10()
+                let lo = -hundred_two.log10()
+                (a - lo) / (-six.log10() - lo)
+            }
+        },
+    }
+}
+
+/// Synthesize a tone/oscillator for `frames` samples starting at `phase` (in cycles).
+/// Every channel receives the same signal. Deterministic for `.Noise`.
+pub fn AudioBuffer.tone(
+    sample_rate: u32,
+    speakers: SpeakerLayout,
+    frames: u32,
+    frequency: f32,
+    volume: f32,
+    waveform: Waveform,
+    phase: f64,
+) -> AudioBuffer {
+    let b = AudioBuffer.new(sample_rate, speakers, frames)
+    let sr = sample_rate.to_f64()
+    let f = frequency.to_f64()
+    let seed: u32 = 0x1234567
+    for i in 0..frames.to_u64() {
+        let t = phase + i.to_f64() * f / sr
+        let frac = t - t.floor()
+        let s: f64 = match waveform {
+            .Sine => (2.0 * PI * t).sin(),
+            .Square => if frac < 0.5 { 1.0 } else { -1.0 },
+            .Triangle => 1.0 - 4.0 * (frac - 0.5).abs(),
+            .Saw => 2.0 * frac - 1.0,
+            .Noise => {
+                seed = seed.wrapping_mul(1664525) + 1013904223
+                let u = ((seed >> 8) & 0xffff).to_f64() / 32768.0
+                u - 1.0
+            },
+        }
+        let v = (s * volume.to_f64()).to_f32()
+        for c in 0..b.data.len() {
+            b.data[c][i] = v
+        }
+    }
+    b
+}
+
+/// Zero-crossing estimate of the dominant frequency (useful in tests).
+pub fn AudioBuffer.estimate_frequency(b: AudioBuffer) -> f32 {
+    if b.frames < 2 || b.data.len() == 0 { return 0.0 }
+    let n = b.frames.to_u64()
+    let crossings: u64 = 0
+    let prev = b.data[0][0]
+    for i in 1..n {
+        let cur = b.data[0][i]
+        if (prev <= 0.0 && cur > 0.0) || (prev >= 0.0 && cur < 0.0) { crossings += 1 }
+        prev = cur
+    }
+    let secs = n.to_f32() / b.sample_rate.to_f32()
+    if secs <= 0.0 { 0.0 } else { crossings.to_f32() / (2.0 * secs) }
+}
+
+test "db and fader curves" {
+    assert (db_to_mul(0.0) - 1.0).abs() < 0.0001
+    assert (db_to_mul(-6.0206) - 0.5).abs() < 0.001
+    assert (mul_to_db(0.5) + 6.0206).abs() < 0.001
+    assert fader_db_to_def(0.0, .Iec) == 1.0
+    assert fader_db_to_def(-120.0, .Iec) == 0.0
+    let d = fader_db_to_def(-20.0, .Iec)
+    assert (fader_def_to_db(d, .Iec) + 20.0).abs() < 0.001
+    let c = fader_db_to_def(-12.0, .Cubic)
+    assert (fader_def_to_db(c, .Cubic) + 12.0).abs() < 0.01
+    let l = fader_db_to_def(-30.0, .Logarithmic)
+    assert (fader_def_to_db(l, .Logarithmic) + 30.0).abs() < 0.1
+}
+
+test "audio packing round trips" {
+    let src: [f32] = [0.0, 0.5, -0.5, 1.0, -1.0, 0.25]
+    let b = AudioBuffer.from_interleaved_f32(48000, .Stereo, src)
+    assert b.frames == 3 && b.data.len() == 2
+    assert b.data[0][0] == 0.0 && b.data[1][0] == 0.5
+    assert b.data[0][2] == -1.0 && b.data[1][2] == 0.25
+    let pcm = b.to_packed_s16()
+    assert pcm.len() == 12
+    let back = AudioBuffer.from_interleaved_s16(48000, .Stereo, pcm)
+    assert back.frames == 3
+    assert (back.data[0][1] + 0.5).abs() < 0.001
+    assert (back.data[1][1] - 1.0).abs() < 0.001
+    assert (back.data[1][2] - 0.25).abs() < 0.001
+    assert (back.data[0][2] + 1.0).abs() < 0.001
+    let fbits = b.to_packed_f32()
+    let back2 = AudioBuffer.from_interleaved_f32_bytes(48000, .Stereo, fbits)
+    assert back2.data[1][1] == 1.0 && back2.data[1][2] == 0.25
+}
+
+test "mixing, remixing and resampling" {
+    let tone = AudioBuffer.tone(48000, .Stereo, 4800, 440.0, 0.5, .Sine, 0.0)
+    assert tone.data.len() == 2
+    assert (tone.peak() - 0.5).abs() < 0.01
+    let freq = tone.estimate_frequency()
+    assert (freq - 440.0).abs() < 15.0
+    let mono = tone.remix(.Mono)
+    assert mono.data.len() == 1
+    assert (mono.data[0][10] - 0.5 * (tone.data[0][10] + tone.data[1][10])).abs() < 0.0001
+    let half = tone.resample(24000)
+    assert half.sample_rate == 24000 && half.frames == 2400
+    let up = tone.resample(96000)
+    assert up.frames == 9600
+    let mix = AudioBuffer.new(48000, .Stereo, 9600)
+    mix.mix_into(tone, 4800, 1.0)
+    assert mix.data[0][0] == 0.0
+    assert (mix.data[0][4800] - tone.data[0][0]).abs() < 0.0001
+    assert (mix.data[0][4800 + 10] - tone.data[0][10]).abs() < 0.0001
+    let sq = AudioBuffer.tone(48000, .Mono, 100, 1000.0, 1.0, .Square, 0.0)
+    assert sq.data[0][0] == 1.0
+    let rms = sq.rms()
+    assert (rms - 1.0).abs() < 0.01
+    assert sq.peak_db() < 0.001
+}

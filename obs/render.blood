@@ -1,0 +1,754 @@
+/// Software render pipeline: source content generation (color, image, text,
+/// slideshow, media, test pattern, capture placeholder), scene compositing
+/// with transforms/bounds/crops/blending, filter chains, transitions,
+/// program/preview views and the audio mixer.
+namespace obs
+
+// ---------------------------------------------------------------------------
+// Source content
+// ---------------------------------------------------------------------------
+
+priv fn abgr_to_rgb(c: u32) -> (u8, u8, u8) {
+    ((c & 0xff).to_u8(), ((c >> 8) & 0xff).to_u8(), ((c >> 16) & 0xff).to_u8())
+}
+
+/// Draw text with a vertical color gradient using the built-in 5x7 font.
+priv fn draw_text_gradient(
+    mut dst: Frame,
+    x: i32,
+    y: i32,
+    text: str,
+    c1: (u8, u8, u8, u8),
+    c2: (u8, u8, u8, u8),
+    scale: u32,
+    total_h: i32,
+) {
+    let sc = if scale == 0 { 1 } else { scale }
+    let sc_i = sc.to_i32()
+    let cx = x
+    let cy = y
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == '\n' {
+            cx = x
+            cy += 8 * sc_i
+            continue
+        }
+        for col in 0..5u64 {
+            let bits = font_column(ch, col).to_u32()
+            for row in 0..7u64 {
+                if ((bits >> row.to_u32()) & 1) != 0 {
+                    let py = cy + row.to_i32() * sc_i
+                    let t = if total_h > 0 { ((py - y).to_f32() / total_h.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
+                    let r = (c1.0.to_f32() + (c2.0.to_f32() - c1.0.to_f32()) * t).round().to_u8()
+                    let g = (c1.1.to_f32() + (c2.1.to_f32() - c1.1.to_f32()) * t).round().to_u8()
+                    let b = (c1.2.to_f32() + (c2.2.to_f32() - c1.2.to_f32()) * t).round().to_u8()
+                    draw_rect(mut dst, cx + col.to_i32() * sc_i, py, sc_i, sc_i, r, g, b, c1.3, .Normal)
+                }
+            }
+        }
+        cx += 6 * sc_i
+    }
+}
+
+priv fn render_text_source(s: Source) -> Frame {
+    let kind = s.kind.clone()
+    match kind {
+        .Text { text, font_size, color, outline, outline_color, outline_size, align, valign, gradient, gradient_color, scale, .. } => {
+            let w = if s.width > 0 { s.width } else { 1 }
+            let h = if s.height > 0 { s.height } else { 1 }
+            let out = Frame.new(w, h)
+            let bk_opacity = s.settings.get_int("bk_opacity").to_i32()
+            if bk_opacity > 0 {
+                let bk = abgr_to_rgb(s.settings.get_int("bk_color").to_u32())
+                let ba = (std.num.clamp(bk_opacity, 0, 100).to_f32() / 100.0 * 255.0).round().to_u8()
+                draw_rect(mut out, 0, 0, w.to_i32(), h.to_i32(), bk.0, bk.1, bk.2, ba, .Normal)
+            }
+            let opacity = s.settings.get_int("opacity").to_i32()
+            let oa = (std.num.clamp(opacity, 0, 100).to_f32() / 100.0).clamp(0.0, 1.0)
+            let c1 = abgr_to_rgb(color)
+            let a1 = (oa * 255.0).round().to_u8()
+            let (tw, th) = text_size(text, scale)
+            let pad: i32 = if outline { (outline_size * scale).to_i32() + 2 } else { 2 }
+            let avail_w = w.to_i32() - pad * 2
+            let avail_h = h.to_i32() - pad * 2
+            let ox = match align {
+                .Left => 0,
+                .Center => (avail_w - tw.to_i32()) / 2,
+                .Right => avail_w - tw.to_i32(),
+            }
+            let oy = match valign {
+                .Top => 0,
+                .Center => (avail_h - th.to_i32()) / 2,
+                .Bottom => avail_h - th.to_i32(),
+            }
+            let tx = pad + ox
+            let ty = pad + oy
+            if outline && outline_size > 0 {
+                let oc = abgr_to_rgb(outline_color)
+                let oop = s.settings.get_int("outline_opacity").to_i32()
+                let oalpha = (oa * (std.num.clamp(oop, 0, 100).to_f32() / 100.0) * 255.0).round().to_u8()
+                let off = std.num.clamp(((outline_size * scale) / 2).to_i32(), 1, 1000)
+                let dirs: [(i32, i32); 8] = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+                for d in dirs {
+                    draw_text(mut out, tx + d.0 * off, ty + d.1 * off, text, oc.0, oc.1, oc.2, oalpha, scale)
+                }
+            }
+            if gradient {
+                let c2rgb = abgr_to_rgb(gradient_color)
+                let gop = s.settings.get_int("gradient_opacity").to_i32()
+                let a2 = (oa * (std.num.clamp(gop, 0, 100).to_f32() / 100.0) * 255.0).round().to_u8()
+                draw_text_gradient(mut out, tx, ty, text, (c1.0, c1.1, c1.2, a1), (c2rgb.0, c2rgb.1, c2rgb.2, a2), scale, th.to_i32())
+            } else {
+                draw_text(mut out, tx, ty, text, c1.0, c1.1, c1.2, a1, scale)
+            }
+            let _ = font_size
+            out
+        },
+        _ => Frame.filled(1, 1, 0, 0, 0, 0),
+    }
+}
+
+priv fn noise_byte(x: u32, y: u32, seed: u32, tick: u64) -> u8 {
+    let h = x.to_u64().wrapping_mul(374761393)
+        .wrapping_add(y.to_u64().wrapping_mul(668265263))
+        .wrapping_add(seed.to_u64().wrapping_mul(2246822519))
+        .wrapping_add(tick.wrapping_mul(3266489917))
+    let v = ((h >> 13) ^ h).wrapping_mul(1274126177)
+    ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn render_test_pattern(pattern: PatternKind, w: u32, h: u32, seed: u32, tick: u64) -> Frame {
+    let out = Frame.new(w, h)
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    match pattern {
+        .ColorBars => {
+            let colors = [(255u8, 255u8, 255u8), (255, 255, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)]
+            for x in 0..wi {
+                let bar = ((x.to_u64() * 8) / w.to_u64()).to_i32()
+                let idx = std.num.clamp(bar, 0, 7).to_u64()
+                let c = colors[idx]
+                for y in 0..hi { out.set_pixel(x, y, c.0, c.1, c.2, 255) }
+            }
+        },
+        .SmpteBars => {
+            let top = (hi * 2) / 3
+            let mid = top + (hi / 12)
+            let colors = [(191u8, 191u8, 191u8), (191, 191, 0), (0, 191, 191), (0, 191, 0), (191, 0, 191), (191, 0, 0), (0, 0, 191)]
+            let rev = [(0u8, 0u8, 191u8), (19, 19, 19), (191, 0, 191), (19, 19, 19), (0, 191, 191), (19, 19, 19), (191, 191, 191)]
+            for x in 0..wi {
+                let bar = ((x.to_u64() * 7) / w.to_u64()).to_i32()
+                let idx = std.num.clamp(bar, 0, 6).to_u64()
+                let ct = colors[idx]
+                let cm = rev[idx]
+                for y in 0..top { out.set_pixel(x, y, ct.0, ct.1, ct.2, 255) }
+                for y in top..mid { out.set_pixel(x, y, cm.0, cm.1, cm.2, 255) }
+                // Bottom section: -I, white, +Q, black, pluge, gray.
+                let seg = ((x.to_u64() * 6) / w.to_u64()).to_i32()
+                let bc: (u8, u8, u8) = match seg {
+                    0 => (0u8, 33u8, 76u8),
+                    1 => (255, 255, 255),
+                    2 => (76, 0, 110),
+                    3 => (19, 19, 19),
+                    4 => (9, 9, 9),
+                    _ => (255, 255, 255),
+                }
+                for y in mid..hi { out.set_pixel(x, y, bc.0, bc.1, bc.2, 255) }
+            }
+        },
+        .Checkerboard => {
+            let cell = std.num.clamp(w.to_i32() / 16, 4, 64)
+            let shift = if tick > 0 { ((tick * cell.to_u64()) % (cell.to_u64() * 2)).to_i32() } else { 0 }
+            for y in 0..hi {
+                for x in 0..wi {
+                    let cx = (x + shift) / cell
+                    let cy = y / cell
+                    let v: u8 = if ((cx + cy) % 2) == 0 { 230 } else { 40 }
+                    out.set_pixel(x, y, v, v, v, 255)
+                }
+            }
+        },
+        .Gradient => {
+            let shift = if tick > 0 { (tick % 256).to_u8() } else { 0 }
+            for x in 0..wi {
+                let t = if wi > 1 { x.to_f32() / (wi - 1).to_f32() } else { 0.0 }
+                let v = ((t * 255.0).round().to_i32().wrapping_add(shift.to_i32()) % 256).to_u8()
+                for y in 0..hi { out.set_pixel(x, y, v, v, v, 255) }
+            }
+        },
+        .Noise => {
+            for y in 0..hi {
+                for x in 0..wi {
+                    let v = noise_byte(x.to_u32(), y.to_u32(), seed, tick)
+                    out.set_pixel(x, y, v, v, v, 255)
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn render_capture_placeholder(mode: CaptureMode, monitor: u32, title: str, w: u32, h: u32) -> Frame {
+    let out = Frame.filled(w, h, 24, 26, 32, 255)
+    let label = match mode {
+        .Display => "Display ${monitor + 1}".clone(),
+        .Window => if title.len() > 0 { title.clone() } else { "Window Capture" },
+        .Game => "Game Capture",
+        .None => "Capture",
+    }
+    let scale: u32 = if w >= 640 { 3 } else if w >= 320 { 2 } else { 1 }
+    let (tw, th) = text_size(label, scale)
+    let tx = (w.to_i32() - tw.to_i32()) / 2
+    let ty = (h.to_i32() - th.to_i32()) / 2
+    draw_text(mut out, tx, ty, label, 220, 220, 230, 255, scale)
+    let note = "Software capture placeholder"
+    if w >= 320 && h >= 120 {
+        let (nw, _) = text_size(note, 1)
+        draw_text(mut out, (w.to_i32() - nw.to_i32()) / 2, ty + th.to_i32() + 8, note, 140, 150, 170, 255, 1)
+    }
+    out
+}
+
+/// Render a source's own (unfiltered) content frame.
+pub fn raw_source_frame(s: Source, tick: u64) -> Frame {
+    let kind = s.kind.clone()
+    match kind {
+        .Color { color, width, height } => {
+            let c = abgr_to_rgba(color)
+            Frame.filled(width, height, c.0, c.1, c.2, c.3)
+        },
+        .Image { .. } => match s.loaded_image.clone() {
+            .Some(f) => f.clone(),
+            .None => {
+                let w = if s.width > 0 { s.width } else { 1 }
+                let h = if s.height > 0 { s.height } else { 1 }
+                Frame.filled(w, h, 0, 0, 0, 0)
+            },
+        },
+        .Text { .. } => render_text_source(s),
+        .Slideshow { .. } => {
+            let n = s.loaded_frames.len()
+            if n == 0 { return Frame.filled(1, 1, 0, 0, 0, 0) }
+            let idx = if s.slide_index >= n { 0 } else { s.slide_index }
+            s.loaded_frames[idx].clone()
+        },
+        .Media { .. } => {
+            match s.loaded_image.clone() {
+                .Some(f) => return f.clone(),
+                .None => {},
+            }
+            let n = s.loaded_frames.len()
+            if n > 0 {
+                let idx = if s.media_index >= n { n - 1 } else { s.media_index }
+                return s.loaded_frames[idx].clone()
+            }
+            Frame.filled(1, 1, 0, 0, 0, 0)
+        },
+        .TestPattern { pattern, width, height, seed, animate } => {
+            render_test_pattern(pattern, width, height, seed, if animate { tick } else { 0 })
+        },
+        .Capture { mode, monitor, title, .. } => {
+            let w = if s.width > 0 { s.width } else { 1920 }
+            let h = if s.height > 0 { s.height } else { 1080 }
+            render_capture_placeholder(mode, monitor, title, w, h)
+        },
+        _ => Frame.filled(1, 1, 0, 0, 0, 0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene / source rendering
+// ---------------------------------------------------------------------------
+
+/// Render a source by id, including filter chains and nested scene/group content.
+pub fn render_source_by_id(mut ctx: ObsContext, source_id: u64, tick: u64, interval_ms: f32, depth: u32) -> Frame {
+    if depth > 8 { return Frame.filled(1, 1, 0, 0, 0, 0) }
+    let idx = match ctx.source_index(source_id) {
+        .Some(i) => i,
+        .None => return Frame.filled(1, 1, 0, 0, 0, 0),
+    }
+    let composite = match ctx.sources[idx].kind {
+        .Scene { } | .Group { } => true,
+        _ => false,
+    }
+    let raw = if composite {
+        render_scene_by_id(mut ctx, source_id, tick, interval_ms, depth + 1)
+    } else {
+        raw_source_frame(ctx.sources[idx], tick)
+    }
+    let filters = std.mem.take(mut ctx.sources[idx].filters)
+    let out = apply_video_filters(raw, mut filters, tick, interval_ms)
+    ctx.sources[idx].filters = filters
+    out
+}
+
+/// Render a scene (or group) into a canvas-sized frame.
+pub fn render_scene_by_id(mut ctx: ObsContext, scene_id: u64, tick: u64, interval_ms: f32, depth: u32) -> Frame {
+    if depth > 8 { return Frame.filled(1, 1, 0, 0, 0, 0) }
+    let si = match ctx.scene_index(scene_id) {
+        .Some(i) => i,
+        .None => return Frame.filled(1, 1, 0, 0, 0, 0),
+    }
+    let is_group = ctx.scenes[si].is_group
+    let gw = ctx.scenes[si].width
+    let gh = ctx.scenes[si].height
+    let cw = if is_group && gw > 0 { gw } else { ctx.video.base_width }
+    let ch = if is_group && gh > 0 { gh } else { ctx.video.base_height }
+    let items = ctx.scenes[si].items.clone()
+    let canvas = Frame.new(cw, ch)
+    for item in items {
+        if !item.visible { continue }
+        let src_idx = match ctx.source_index(item.source_id) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if !ctx.sources[src_idx].has_video() { continue }
+        let src_frame = render_source_by_id(mut ctx, item.source_id, tick, interval_ms, depth + 1)
+        if src_frame.is_empty() { continue }
+        let layout = item_layout(src_frame.width, src_frame.height, item.transform, item.crop)
+        if layout.src_w <= 0.0 || layout.src_h <= 0.0 || layout.box_w <= 0.0 || layout.box_h <= 0.0 { continue }
+        let point = item.scale_filter == .Point || item.scale_filter == .Disable
+        draw_frame_region(
+            mut canvas,
+            src_frame,
+            layout.matrix,
+            item.blend_type,
+            1.0,
+            layout.src_x,
+            layout.src_y,
+            layout.src_x + layout.src_w,
+            layout.src_y + layout.src_h,
+            point,
+        )
+    }
+    let filters = std.mem.take(mut ctx.scenes[si].filters)
+    let out = apply_video_filters(canvas, mut filters, tick, interval_ms)
+    ctx.scenes[si].filters = filters
+    out
+}
+
+/// Render the program output at the base canvas size (with active transition).
+pub fn render_program_base(mut ctx: ObsContext, tick: u64, interval_ms: f32) -> Frame {
+    if ctx.transition_active {
+        let from_id = ctx.transition_from_scene_id
+        let to_id = if ctx.pending_program_scene_id != 0 { ctx.pending_program_scene_id } else { ctx.program_scene_id }
+        let a = render_scene_by_id(mut ctx, from_id, tick, interval_ms, 0)
+        let b = render_scene_by_id(mut ctx, to_id, tick, interval_ms, 0)
+        match ctx.transition_index(ctx.active_transition_id) {
+            .Some(ti) => {
+                let tr = ctx.transitions[ti].clone()
+                tr.mix = ctx.transition_mix
+                transition_render(tr, a, b)
+            },
+            .None => b,
+        }
+    } else {
+        render_scene_by_id(mut ctx, ctx.program_scene_id, tick, interval_ms, 0)
+    }
+}
+
+/// Render the program output at the configured output resolution.
+pub fn render_program_frame(mut ctx: ObsContext, tick: u64, interval_ms: f32) -> Frame {
+    let base = render_program_base(mut ctx, tick, interval_ms)
+    let ow = ctx.video.output_width
+    let oh = ctx.video.output_height
+    if ow == 0 || oh == 0 || (ow == base.width && oh == base.height) {
+        return base
+    }
+    base.scale(ow, oh, ctx.video.scale_type)
+}
+
+/// Render the preview scene (program scene when studio mode is off).
+pub fn render_preview_frame(mut ctx: ObsContext, tick: u64, interval_ms: f32) -> Frame {
+    if ctx.studio_mode {
+        let base = render_scene_by_id(mut ctx, ctx.preview_scene_id, tick, interval_ms, 0)
+        let ow = ctx.video.output_width
+        let oh = ctx.video.output_height
+        if ow == 0 || oh == 0 || (ow == base.width && oh == base.height) { return base }
+        return base.scale(ow, oh, ctx.video.scale_type)
+    }
+    render_program_frame(mut ctx, tick, interval_ms)
+}
+
+/// Fit a canvas frame into a viewport (preview pane) with zoom and pan.
+pub fn render_view_frame(canvas: Frame, view_w: u32, view_h: u32, zoom: f32, pan_x: f32, pan_y: f32) -> Frame {
+    let out = Frame.filled(view_w, view_h, 28, 28, 32, 255)
+    if canvas.is_empty() || view_w == 0 || view_h == 0 { return out }
+    let sx = view_w.to_f32() / canvas.width.to_f32()
+    let sy = view_h.to_f32() / canvas.height.to_f32()
+    let fit = (if sx < sy { sx } else { sy }) * zoom.clamp(0.1, 8.0)
+    let dw = canvas.width.to_f32() * fit
+    let dh = canvas.height.to_f32() * fit
+    let dx = (view_w.to_f32() - dw) * 0.5 + pan_x
+    let dy = (view_h.to_f32() - dh) * 0.5 + pan_y
+    draw_scaled(mut out, canvas, dx, dy, dw, dh, .Normal, 1.0)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Audio rendering and mixing
+// ---------------------------------------------------------------------------
+
+/// Stereo balance gains for a balance value in [0, 1] (0.5 = center).
+pub fn balance_gain_pair(balance: f32) -> (f32, f32) {
+    let b = balance.clamp(0.0, 1.0)
+    if b < 0.5 { (1.0, b * 2.0) }
+    else if b > 0.5 { ((1.0 - b) * 2.0, 1.0) }
+    else { (1.0, 1.0) }
+}
+
+/// Mix `src` into `dst` with gain and stereo balance (channel-layout aware).
+pub fn mix_audio_into(mut dst: AudioBuffer, src: AudioBuffer, gain: f32, balance: f32) {
+    if src.frames == 0 || dst.frames == 0 || gain <= 0.0 { return }
+    let conv = if src.sample_rate == dst.sample_rate && src.speakers == dst.speakers {
+        src.clone()
+    } else {
+        src.convert(dst.sample_rate, dst.speakers)
+    }
+    let ch = dst.data.len()
+    let n = conv.frames.to_u64()
+    let total = dst.frames.to_u64()
+    let (bl, br) = balance_gain_pair(balance)
+    for c in 0..ch {
+        let g = gain * (if ch == 2 { if c == 0 { bl } else { br } } else { 1.0 })
+        for i in 0..n {
+            if i >= total { break }
+            dst.data[c][i] += conv.data[c][i] * g
+        }
+    }
+}
+
+/// Generate the audio of one source for `frames` samples and apply its filters.
+pub fn render_source_audio(mut s: Source, sample_rate: u32, speakers: SpeakerLayout, frames: u32) -> AudioBuffer {
+    let buf = AudioBuffer.new(sample_rate, speakers, frames)
+    let kind = s.kind.clone()
+    match kind {
+        .Tone { frequency, volume, waveform } => {
+            let sr = sample_rate.to_f64()
+            let f = frequency.to_f64()
+            let vol = volume.to_f64()
+            for i in 0..frames.to_u64() {
+                let t = s.tone_phase + i.to_f64() * f / sr
+                let frac = t - t.floor()
+                let v: f64 = match waveform {
+                    .Sine => (2.0 * PI * t).sin(),
+                    .Square => if frac < 0.5 { 1.0 } else { -1.0 },
+                    .Triangle => 1.0 - 4.0 * (frac - 0.5).abs(),
+                    .Saw => 2.0 * frac - 1.0,
+                    .Noise => {
+                        let n = noise_byte(i.to_u32(), 0, 7, s.pattern_tick)
+                        (n.to_f64() / 127.5) - 1.0
+                    },
+                }
+                let sample = (v * vol).to_f32()
+                for c in 0..buf.data.len() { buf.data[c][i] = sample }
+            }
+            s.tone_phase += frames.to_f64() * f / sr
+            s.tone_phase = s.tone_phase - s.tone_phase.floor()
+        },
+        .Media { speed, loop_play, .. } => {
+            match s.loaded_audio.clone() {
+                .Some(clip) => {
+                    if clip.frames > 0 && clip.data.len() > 0 {
+                        let out_ch = buf.data.len()
+                        let clip_ch = clip.data.len()
+                        let total = clip.frames.to_u64()
+                        let step = (clip.sample_rate.to_f64() / sample_rate.to_f64()) * speed.to_f64()
+                        for i in 0..frames.to_u64() {
+                            let src_f = s.audio_pos.to_f64() + i.to_f64() * step
+                            let i0 = src_f.floor().to_u64()
+                            if i0 >= total {
+                                if loop_play {
+                                    i0 = i0 % total
+                                } else {
+                                    break
+                                }
+                            }
+                            let frac = (src_f - src_f.floor()).to_f32()
+                            let i1 = i0 + 1
+                            if i1 >= total {
+                                if loop_play { i1 = 0 } else { i1 = total - 1 }
+                            }
+                            for c in 0..out_ch {
+                                let sc: u64 = if clip_ch == out_ch { c }
+                                    else if clip_ch == 1 { 0 }
+                                    else if c < clip_ch { c }
+                                    else { clip_ch - 1 }
+                                let a = clip.data[sc][i0]
+                                let b = clip.data[sc][i1]
+                                buf.data[c][i] = a + (b - a) * frac
+                            }
+                        }
+                        let advance = (frames.to_f64() * step).round().to_u64()
+                        let pos = s.audio_pos + advance
+                        if loop_play && total > 0 {
+                            pos = pos % total
+                        } else if pos > total {
+                            pos = total
+                        }
+                        s.audio_pos = pos
+                    }
+                },
+                .None => {},
+            }
+        },
+        _ => {},
+    }
+    let filters = std.mem.take(mut s.filters)
+    let out = apply_audio_filters(buf, mut filters)
+    s.filters = filters
+    out
+}
+
+/// Mix the audio of every visible audio source in a scene (recursively).
+pub fn mix_scene_audio(mut ctx: ObsContext, scene_id: u64, sample_rate: u32, speakers: SpeakerLayout, frames: u32, depth: u32) -> AudioBuffer {
+    let out = AudioBuffer.new(sample_rate, speakers, frames)
+    if depth > 8 { return out }
+    let si = match ctx.scene_index(scene_id) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    let items = ctx.scenes[si].items.clone()
+    for item in items {
+        if !item.visible { continue }
+        let src_idx = match ctx.source_index(item.source_id) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        if !ctx.sources[src_idx].has_audio() { continue }
+        let composite = match ctx.sources[src_idx].kind {
+            .Scene { } | .Group { } => true,
+            _ => false,
+        }
+        let sub = if composite {
+            mix_scene_audio(mut ctx, item.source_id, sample_rate, speakers, frames, depth + 1)
+        } else {
+            render_source_audio(mut ctx.sources[src_idx], sample_rate, speakers, frames)
+        }
+        let gain = ctx.sources[src_idx].volume_mul()
+        let bal = ctx.sources[src_idx].balance
+        mix_audio_into(mut out, sub, gain, bal)
+    }
+    out
+}
+
+/// Mix the program audio, crossfading during an active transition.
+pub fn mix_program_audio(mut ctx: ObsContext, frames: u32) -> AudioBuffer {
+    let sr = ctx.audio.sample_rate
+    let spk = ctx.audio.speakers
+    if ctx.transition_active {
+        let from_id = ctx.transition_from_scene_id
+        let to_id = if ctx.pending_program_scene_id != 0 { ctx.pending_program_scene_id } else { ctx.program_scene_id }
+        let a = mix_scene_audio(mut ctx, from_id, sr, spk, frames, 0)
+        let b = mix_scene_audio(mut ctx, to_id, sr, spk, frames, 0)
+        match ctx.transition_index(ctx.active_transition_id) {
+            .Some(ti) => {
+                let tr = ctx.transitions[ti].clone()
+                tr.mix = ctx.transition_mix
+                transition_audio(tr, a, b)
+            },
+            .None => b,
+        }
+    } else {
+        mix_scene_audio(mut ctx, ctx.program_scene_id, sr, spk, frames, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "render color, image, text and pattern sources" {
+    let ctx = ObsContext.new()
+    let red = ctx.add_source("Red", "color_source", {
+        let d = Data.new()
+        d.set_int("color", 0xFF0000FF)
+        d.set_int("width", 16)
+        d.set_int("height", 8)
+        d
+    })
+    let f = render_source_by_id(mut ctx, red, 0, 16.0, 0)
+    assert f.width == 16 && f.height == 8
+    assert f.get_pixel(0, 0) == (255, 0, 0, 255)
+
+    let text = ctx.add_source("Title", "text_gdiplus", {
+        let d = Data.new()
+        d.set_string("text", "Hi")
+        d
+    })
+    let tf = render_source_by_id(mut ctx, text, 0, 16.0, 0)
+    assert tf.width > 20 && tf.height > 20
+    let lit: u64 = 0
+    for i in 0..(tf.width.to_u64() * tf.height.to_u64()) {
+        if tf.data[i * 4 + 3] > 0 { lit += 1 }
+    }
+    assert lit > 50
+
+    let pat = ctx.add_source("Bars", "test_pattern", {
+        let d = Data.new()
+        d.set_string("pattern", "color_bars")
+        d.set_int("width", 80)
+        d.set_int("height", 40)
+        d
+    })
+    let pf = render_source_by_id(mut ctx, pat, 0, 16.0, 0)
+    assert pf.get_pixel(2, 20) == (255, 255, 255, 255)
+    assert pf.get_pixel(12, 20) == (255, 255, 0, 255)
+    assert pf.get_pixel(77, 20) == (0, 0, 0, 255)
+}
+
+test "scene compositing with transforms, crop and blending" {
+    let ctx = ObsContext.new()
+    let scene = ctx.program_scene_id
+    ctx.set_video_settings(VideoSettings { base_width: 64, base_height: 32, output_width: 64, output_height: 32, fps_num: 30, ..VideoSettings {} })
+    let red = ctx.add_source("Red", "color_source", {
+        let d = Data.new()
+        d.set_int("color", 0xFF0000FF)
+        d.set_int("width", 16)
+        d.set_int("height", 16)
+        d
+    })
+    let blue = ctx.add_source("Blue", "color_source", {
+        let d = Data.new()
+        d.set_int("color", 0xFFFF0000)
+        d.set_int("width", 16)
+        d.set_int("height", 16)
+        d
+    })
+    let item_red = ctx.add_scene_item(scene, red) ?? 0
+    let item_blue = ctx.add_scene_item(scene, blue) ?? 0
+    assert ctx.set_item_transform(scene, item_red, TransformInfo {
+        pos: Vec2 { x: 8.0, y: 4.0 },
+        scale: Vec2 { x: 2.0, y: 2.0 },
+        alignment: ALIGN_TOP_LEFT,
+        ..TransformInfo {}
+    })
+    let f = render_scene_by_id(mut ctx, scene, 0, 16.0, 0)
+    assert f.width == 64 && f.height == 32
+    // Background is transparent; red covers (8..40, 4..36 clipped to 32); blue at (0..16, 0..16).
+    assert f.get_pixel(0, 20) == (0, 0, 0, 0)
+    assert f.get_pixel(10, 10) == (0, 0, 255, 255)
+    assert f.get_pixel(10, 20) == (255, 0, 0, 255)
+    assert f.get_pixel(20, 4) == (255, 0, 0, 255)
+    // Hide blue -> red shows where its box is, transparent outside it.
+    assert ctx.set_item_visible(scene, item_blue, false)
+    let f2 = render_scene_by_id(mut ctx, scene, 0, 16.0, 0)
+    assert f2.get_pixel(4, 4) == (0, 0, 0, 0)
+    assert f2.get_pixel(10, 10) == (255, 0, 0, 255)
+    // Crop red's right 8 source pixels -> drawn box halves (x 8..24).
+    assert ctx.set_item_crop(scene, item_red, Crop { left: 0, top: 0, right: 8, bottom: 0 })
+    let f3 = render_scene_by_id(mut ctx, scene, 0, 16.0, 0)
+    assert f3.get_pixel(10, 10) == (255, 0, 0, 255)
+    assert f3.get_pixel(30, 10) == (0, 0, 0, 0)
+    let _ = item_blue
+}
+
+test "scene order, nested scenes, transitions and filters" {
+    let ctx = ObsContext.new()
+    ctx.set_video_settings(VideoSettings { base_width: 32, base_height: 32, output_width: 32, output_height: 32, fps_num: 30, ..VideoSettings {} })
+    let scene_a = ctx.program_scene_id
+    let scene_b = ctx.add_scene("Scene B")
+    let red = ctx.add_source("Red", "color_source", {
+        let d = Data.new()
+        d.set_int("color", 0xFF0000FF)
+        d.set_int("width", 32)
+        d.set_int("height", 32)
+        d
+    })
+    let blue = ctx.add_source("Blue", "color_source", {
+        let d = Data.new()
+        d.set_int("color", 0xFFFF0000)
+        d.set_int("width", 32)
+        d.set_int("height", 32)
+        d
+    })
+    let _ = ctx.add_scene_item(scene_a, red)
+    let _ = ctx.add_scene_item(scene_b, blue)
+    // Program = scene A (red). Start fade to scene B (blue).
+    let fade = ctx.active_transition_id
+    assert ctx.set_active_transition(fade)
+    assert ctx.set_program_scene(scene_b)
+    assert ctx.transition_active
+    let f = render_program_frame(mut ctx, 0, 16.0)
+    assert f.get_pixel(0, 0) == (255, 0, 0, 255)
+    ctx.advance(150.0)
+    let mid = render_program_frame(mut ctx, 1, 16.0)
+    let p = mid.get_pixel(0, 0)
+    assert p.0 >= 120 && p.0 <= 135 && p.2 >= 120 && p.2 <= 135
+    ctx.advance(200.0)
+    let done = render_program_frame(mut ctx, 2, 16.0)
+    assert done.get_pixel(0, 0) == (0, 0, 255, 255)
+
+    // Scene source inside scene A with a 180 degree... use half scale + offset.
+    let nested = ctx.add_source("Nested", "scene", Data.new())
+    let nested_scene = nested
+    let _ = ctx.add_scene_item(nested_scene, red)
+    let _ = ctx.add_scene_item(scene_a, nested)
+    // Add a brightness color correction filter on red inside nested.
+    let fid = ctx.add_source_filter(red, "color_filter_v2", "Bright", {
+        let d = Data.new()
+        d.set_double("brightness", 0.0)
+        d
+    }) ?? 0
+    assert fid != 0
+    assert ctx.set_filter_enabled(red, fid, false)
+    let _ = ctx.add_source_filter(red, "crop_filter", "Crop", {
+        let d = Data.new()
+        d.set_bool("relative", false)
+        d.set_int("left", 16)
+        d.set_int("top", 0)
+        d.set_int("right", 0)
+        d.set_int("bottom", 0)
+        d
+    })
+    let scene_src_frame = render_source_by_id(mut ctx, nested_scene, 0, 16.0, 0)
+    assert scene_src_frame.width == 32 && scene_src_frame.height == 32
+    // Crop filter shrinks red's frame to 16x32 at the item origin: left half filled, right transparent.
+    assert scene_src_frame.get_pixel(4, 4) == (255, 0, 0, 255)
+    assert scene_src_frame.get_pixel(20, 4) == (0, 0, 0, 0)
+}
+
+test "preview view and audio mixing" {
+    let ctx = ObsContext.new()
+    ctx.set_video_settings(VideoSettings { base_width: 64, base_height: 32, output_width: 64, output_height: 32, fps_num: 30, ..VideoSettings {} })
+    ctx.set_audio_settings(AudioSettings { sample_rate: 48000, speakers: .Stereo })
+    let scene = ctx.program_scene_id
+    let tone = ctx.add_source("Tone", "tone_source", {
+        let d = Data.new()
+        d.set_double("frequency", 440.0)
+        d.set_double("volume", 0.5)
+        d
+    })
+    let _ = ctx.add_scene_item(scene, tone)
+    let f = render_program_frame(mut ctx, 0, 16.0)
+    let view = render_view_frame(f, 128, 64, 1.0, 0.0, 0.0)
+    assert view.width == 128 && view.height == 64
+    // Canvas fills 128x64 (aspect 2:1 matches); background pixel is tone-transparent -> view bg.
+    assert view.get_pixel(0, 0) == (28, 28, 32, 255)
+
+    let audio = mix_program_audio(mut ctx, 480)
+    assert audio.frames == 480 && audio.data.len() == 2
+    assert audio.peak() > 0.4 && audio.peak() <= 0.5
+    // Mute -> silence.
+    assert ctx.set_source_mute(tone, true)
+    let muted = mix_program_audio(mut ctx, 480)
+    assert muted.peak() == 0.0
+    assert ctx.set_source_mute(tone, false)
+    // Volume -6 dB -> ~0.25.
+    assert ctx.set_source_volume_db(tone, -6.0206)
+    let quiet = mix_program_audio(mut ctx, 480)
+    assert (quiet.peak() - 0.25).abs() < 0.02
+    // Audio filter chain: gain filter -6 dB applied on top.
+    let _ = ctx.add_source_filter(tone, "gain_filter", "Gain", {
+        let d = Data.new()
+        d.set_double("db", -6.0206)
+        d
+    })
+    let quieter = mix_program_audio(mut ctx, 480)
+    assert (quieter.peak() - 0.125).abs() < 0.02
+    // Tone phase advances between calls (continuity).
+    let p1 = mix_program_audio(mut ctx, 480).data[0][0]
+    let p2 = mix_program_audio(mut ctx, 480).data[0][0]
+    assert p1 != p2
+}
