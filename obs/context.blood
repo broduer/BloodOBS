@@ -1,0 +1,858 @@
+/// Core OBS context (libobs/obs.c + frontend state): sources, scenes,
+/// transitions, program/preview scenes, studio mode, settings, hotkeys and
+/// signal dispatch.
+namespace obs
+
+/// Global video settings (obs_video_info).
+pub struct VideoSettings {
+    pub base_width: u32 = 1920
+    pub base_height: u32 = 1080
+    pub output_width: u32 = 1920
+    pub output_height: u32 = 1080
+    pub fps_num: u32 = 60
+    pub fps_den: u32 = 1
+    pub format: VideoFormat = .NV12
+    pub colorspace: VideoColorspace = .Cs709
+    pub range: VideoRange = .Partial
+    pub scale_type: ScaleType = .Bicubic
+}
+
+/// Global audio settings (obs_audio_info).
+pub struct AudioSettings {
+    pub sample_rate: u32 = 48000
+    pub speakers: SpeakerLayout = .Stereo
+}
+
+/// The OBS runtime context owning every source, scene and transition.
+pub struct ObsContext {
+    pub name: str = "BloodOBS"
+    pub version: str = "0.1.0"
+    pub sources: Vec<Source> = Vec.new()
+    pub scenes: Vec<Scene> = Vec.new()
+    pub transitions: Vec<Transition> = Vec.new()
+    pub registry: SourceRegistry = SourceRegistry.new()
+    pub video: VideoSettings = VideoSettings {}
+    pub audio: AudioSettings = AudioSettings {}
+    pub program_scene_id: u64 = 0
+    pub preview_scene_id: u64 = 0
+    pub pending_program_scene_id: u64 = 0
+    pub transition_from_scene_id: u64 = 0
+    pub active_transition_id: u64 = 0
+    pub transition_active: bool = false
+    pub transition_mix: f32 = 1.0
+    pub studio_mode: bool = false
+    pub next_source_id: u64 = 1
+    pub next_transition_id: u64 = 1
+    pub signals: SignalHub = SignalHub.new()
+    pub hotkeys: HotkeyRegistry = HotkeyRegistry.new()
+    pub tick: u64 = 0
+    pub recording: bool = false
+    pub recording_ms: u64 = 0
+    pub streaming: bool = false
+    pub streaming_ms: u64 = 0
+    pub recording_path: str = ""
+    pub rec_output: Option<Recording> = .None
+    pub rec_pending_finalize: Option<Recording> = .None
+    pub rec_next_index: u64 = 1
+    pub profile_name: str = "Untitled"
+    pub collection_name: str = "Untitled"
+}
+
+/// Create a context with the default scene collection: one "Scene", the
+/// "Cut" and "Fade" transitions (Fade active) and standard hotkeys.
+pub fn ObsContext.new() -> ObsContext {
+    let ctx = ObsContext {}
+    ctx.registry = SourceRegistry.new()
+    register_builtin_types(mut ctx.registry)
+    ctx.hotkeys = HotkeyRegistry.new()
+    ctx.hotkeys.register_defaults()
+    let sid = ctx.add_scene("Scene")
+    ctx.program_scene_id = sid
+    ctx.preview_scene_id = sid
+    let _ = ctx.add_transition("Cut", "cut_transition", Data.new())
+    let fade = ctx.add_transition("Fade", "fade_transition", Data.new())
+    ctx.active_transition_id = fade
+    ctx
+}
+
+pub fn ObsContext.source_index(ctx: ObsContext, id: u64) -> Option<u64> {
+    for i in 0..ctx.sources.len() {
+        if ctx.sources[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ObsContext.scene_index(ctx: ObsContext, id: u64) -> Option<u64> {
+    for i in 0..ctx.scenes.len() {
+        if ctx.scenes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ObsContext.transition_index(ctx: ObsContext, id: u64) -> Option<u64> {
+    for i in 0..ctx.transitions.len() {
+        if ctx.transitions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ObsContext.get_source(ctx: ObsContext, id: u64) -> Option<Source> {
+    match ctx.source_index(id) {
+        .Some(i) => .Some(ctx.sources[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ObsContext.get_scene(ctx: ObsContext, id: u64) -> Option<Scene> {
+    match ctx.scene_index(id) {
+        .Some(i) => .Some(ctx.scenes[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ObsContext.get_transition(ctx: ObsContext, id: u64) -> Option<Transition> {
+    match ctx.transition_index(id) {
+        .Some(i) => .Some(ctx.transitions[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ObsContext.source_name(ctx: ObsContext, id: u64) -> str {
+    match ctx.source_index(id) {
+        .Some(i) => ctx.sources[i].name.clone(),
+        .None => "Unknown",
+    }
+}
+
+pub fn ObsContext.find_source_by_name(ctx: ObsContext, name: str) -> Option<u64> {
+    for s in ctx.sources {
+        if s.name == name { return .Some(s.id) }
+    }
+    .None
+}
+
+pub fn ObsContext.find_scene_by_name(ctx: ObsContext, name: str) -> Option<u64> {
+    for s in ctx.scenes {
+        if s.name == name { return .Some(s.id) }
+    }
+    .None
+}
+
+pub fn ObsContext.find_transition_by_name(ctx: ObsContext, name: str) -> Option<u64> {
+    for t in ctx.transitions {
+        if t.name == name { return .Some(t.id) }
+    }
+    .None
+}
+
+/// Reload assets for sources whose path settings changed since the last load.
+pub fn ObsContext.prepare_dirty_sources(mut ctx: ObsContext) needs { std.sys.Fs } {
+    for i in 0..ctx.sources.len() {
+        if ctx.sources[i].assets_dirty {
+            prepare_source(mut ctx.sources[i])
+        }
+    }
+}
+
+/// Add a scene source + scene record; returns the scene/source id.
+pub fn ObsContext.add_scene(mut ctx: ObsContext, name: str) -> u64 {
+    let id = ctx.next_source_id
+    ctx.next_source_id += 1
+    let s = Source.new(id, name, "scene")
+    apply_source_settings(mut s, Data.new())
+    ctx.sources.push(s)
+    ctx.scenes.push(Scene.new(id, name))
+    ctx.signals.emit_simple(SIGNAL_SCENE_LIST_CHANGED, id)
+    id
+}
+
+/// Add a group (scene-like container with its own bounds).
+pub fn ObsContext.add_group(mut ctx: ObsContext, name: str, width: u32, height: u32) -> u64 {
+    let id = ctx.next_source_id
+    ctx.next_source_id += 1
+    let s = Source.new(id, name, "group")
+    apply_source_settings(mut s, Data.new())
+    ctx.sources.push(s)
+    let g = Scene.new_group(id, name)
+    g.width = width
+    g.height = height
+    ctx.scenes.push(g)
+    ctx.signals.emit_simple(SIGNAL_SCENE_LIST_CHANGED, id)
+    id
+}
+
+/// Add a source of any registered input type; returns the new source id.
+pub fn ObsContext.add_source(mut ctx: ObsContext, name: str, source_type: str, settings: Data) -> u64 {
+    let id = ctx.next_source_id
+    ctx.next_source_id += 1
+    let s = Source.new(id, name, source_type)
+    apply_source_settings(mut s, settings)
+    let is_scene = source_type == "scene"
+    let is_group = source_type == "group"
+    let has_audio = s.has_audio()
+    let has_video = s.has_video()
+    ctx.sources.push(s)
+    if is_scene { ctx.scenes.push(Scene.new(id, name)) }
+    if is_group { ctx.scenes.push(Scene.new_group(id, name)) }
+    ctx.hotkeys.register_source_hotkeys(id, has_audio, has_video)
+    ctx.signals.emit_string(SIGNAL_SOURCE_CREATE, id, "name", name)
+    if is_scene || is_group { ctx.signals.emit_simple(SIGNAL_SCENE_LIST_CHANGED, id) }
+    id
+}
+
+pub fn ObsContext.remove_source(mut ctx: ObsContext, source_id: u64) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            let _ = ctx.sources.remove(i) ?? Source {}
+            match ctx.scene_index(source_id) {
+                .Some(si) => { let _ = ctx.scenes.remove(si) ?? Scene {} },
+                .None => {},
+            }
+            for si in 0..ctx.scenes.len() {
+                let k = ctx.scenes[si].items.len()
+                while k > 0 {
+                    k -= 1
+                    if ctx.scenes[si].items[k].source_id == source_id {
+                        let _ = ctx.scenes[si].items.remove(k) ?? SceneItem {}
+                    }
+                }
+            }
+            ctx.signals.emit_simple(SIGNAL_SOURCE_DESTROY, source_id)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.rename_source(mut ctx: ObsContext, source_id: u64, name: str) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            ctx.sources[i].set_name(name)
+            match ctx.scene_index(source_id) {
+                .Some(si) => { ctx.scenes[si].name = name.clone() },
+                .None => {},
+            }
+            ctx.signals.emit_string(SIGNAL_SOURCE_RENAME, source_id, "new_name", name)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.update_source_settings(mut ctx: ObsContext, source_id: u64, settings: Data) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            apply_source_settings(mut ctx.sources[i], settings)
+            ctx.signals.emit_simple(SIGNAL_SOURCE_UPDATE, source_id)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Load external assets (images, slideshows, media, filter masks/LUTs, stinger frames, wipes).
+pub fn ObsContext.prepare_all(mut ctx: ObsContext) needs { std.sys.Fs } {
+    for i in 0..ctx.sources.len() {
+        prepare_source(mut ctx.sources[i])
+        let nf = ctx.sources[i].filters.len()
+        for j in 0..nf {
+            prepare_filter(mut ctx.sources[i].filters[j])
+        }
+    }
+    for i in 0..ctx.scenes.len() {
+        let nf = ctx.scenes[i].filters.len()
+        for j in 0..nf {
+            prepare_filter(mut ctx.scenes[i].filters[j])
+        }
+    }
+    for i in 0..ctx.transitions.len() {
+        prepare_transition(mut ctx.transitions[i])
+    }
+}
+
+pub fn ObsContext.add_transition(mut ctx: ObsContext, name: str, transition_type: str, settings: Data) -> u64 {
+    let id = ctx.next_transition_id
+    ctx.next_transition_id += 1
+    ctx.transitions.push(make_transition(id, name, transition_type, settings))
+    id
+}
+
+pub fn ObsContext.remove_transition(mut ctx: ObsContext, transition_id: u64) -> bool {
+    match ctx.transition_index(transition_id) {
+        .Some(i) => {
+            if ctx.transitions.len() <= 1 { return false }
+            let _ = ctx.transitions.remove(i) ?? make_transition(0, "", "cut_transition", Data.new())
+            if ctx.active_transition_id == transition_id {
+                ctx.active_transition_id = ctx.transitions[0].id
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_active_transition(mut ctx: ObsContext, transition_id: u64) -> bool {
+    match ctx.transition_index(transition_id) {
+        .Some(_) => {
+            ctx.active_transition_id = transition_id
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.update_transition_settings(mut ctx: ObsContext, transition_id: u64, settings: Data) -> bool {
+    match ctx.transition_index(transition_id) {
+        .Some(i) => {
+            ctx.transitions[i].set_settings(settings)
+            true
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene items
+// ---------------------------------------------------------------------------
+
+pub fn ObsContext.add_scene_item(mut ctx: ObsContext, scene_id: u64, source_id: u64) -> Option<u64> {
+    if ctx.source_index(source_id) is .None { return .None }
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let item_id = ctx.scenes[i].add_item(source_id)
+            let p = Data.new()
+            p.set_int("item_id", item_id.to_i64())
+            p.set_int("source_id", source_id.to_i64())
+            ctx.signals.emit(SIGNAL_SCENE_ITEM_ADD, scene_id, p)
+            .Some(item_id)
+        },
+        .None => .None,
+    }
+}
+
+pub fn ObsContext.remove_scene_item(mut ctx: ObsContext, scene_id: u64, item_id: u64) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].remove_item(item_id)
+            if ok {
+                ctx.signals.emit_int(SIGNAL_SCENE_ITEM_REMOVE, scene_id, "item_id", item_id.to_i64())
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_item_visible(mut ctx: ObsContext, scene_id: u64, item_id: u64, visible: bool) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].set_item_visible(item_id, visible)
+            if ok {
+                let p = Data.new()
+                p.set_int("item_id", item_id.to_i64())
+                p.set_bool("item_visible", visible)
+                ctx.signals.emit(SIGNAL_SCENE_ITEM_VISIBLE, scene_id, p)
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_item_locked(mut ctx: ObsContext, scene_id: u64, item_id: u64, locked: bool) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].set_item_locked(item_id, locked)
+            if ok {
+                let p = Data.new()
+                p.set_int("item_id", item_id.to_i64())
+                p.set_bool("item_locked", locked)
+                ctx.signals.emit(SIGNAL_SCENE_ITEM_LOCKED, scene_id, p)
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_item_selected(mut ctx: ObsContext, scene_id: u64, item_id: u64, selected: bool) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].set_item_selected(item_id, selected)
+            if ok {
+                if selected {
+                    ctx.signals.emit_int(SIGNAL_SCENE_ITEM_SELECT, scene_id, "item_id", item_id.to_i64())
+                } else {
+                    ctx.signals.emit_int(SIGNAL_SCENE_ITEM_DESELECT, scene_id, "item_id", item_id.to_i64())
+                }
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.clear_selection(mut ctx: ObsContext, scene_id: u64) {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => ctx.scenes[i].clear_selection(),
+        .None => {},
+    }
+}
+
+pub fn ObsContext.set_item_transform(mut ctx: ObsContext, scene_id: u64, item_id: u64, t: TransformInfo) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].set_item_transform(item_id, t)
+            if ok {
+                ctx.signals.emit_int(SIGNAL_SCENE_ITEM_TRANSFORM, scene_id, "item_id", item_id.to_i64())
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_item_crop(mut ctx: ObsContext, scene_id: u64, item_id: u64, c: Crop) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].set_item_crop(item_id, c)
+            if ok {
+                ctx.signals.emit_int(SIGNAL_SCENE_ITEM_TRANSFORM, scene_id, "item_id", item_id.to_i64())
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_item_blend_type(mut ctx: ObsContext, scene_id: u64, item_id: u64, b: BlendingType) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => ctx.scenes[i].set_item_blend_type(item_id, b),
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_item_scale_filter(mut ctx: ObsContext, scene_id: u64, item_id: u64, f: ScaleType) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => ctx.scenes[i].set_item_scale_filter(item_id, f),
+        .None => false,
+    }
+}
+
+pub fn ObsContext.move_item(mut ctx: ObsContext, scene_id: u64, item_id: u64, movement: OrderMovement) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].move_item(item_id, movement)
+            if ok { ctx.signals.emit_int(SIGNAL_SCENE_ITEM_ORDER, scene_id, "item_id", item_id.to_i64()) }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_item_index(mut ctx: ObsContext, scene_id: u64, item_id: u64, index: u64) -> bool {
+    match ctx.scene_index(scene_id) {
+        .Some(i) => {
+            let ok = ctx.scenes[i].set_item_index(item_id, index)
+            if ok { ctx.signals.emit_int(SIGNAL_SCENE_ITEM_ORDER, scene_id, "item_id", item_id.to_i64()) }
+            ok
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio/filter controls on sources
+// ---------------------------------------------------------------------------
+
+pub fn ObsContext.set_source_mute(mut ctx: ObsContext, source_id: u64, muted: bool) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            ctx.sources[i].set_muted(muted)
+            let p = Data.new()
+            p.set_bool("muted", muted)
+            ctx.signals.emit(SIGNAL_SOURCE_MUTE, source_id, p)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_source_volume_db(mut ctx: ObsContext, source_id: u64, db: f32) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            ctx.sources[i].set_volume_db(db)
+            let p = Data.new()
+            p.set_double("db", db.to_f64())
+            ctx.signals.emit(SIGNAL_SOURCE_VOLUME, source_id, p)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_source_balance(mut ctx: ObsContext, source_id: u64, balance: f32) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            ctx.sources[i].set_balance(balance)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_source_sync_offset(mut ctx: ObsContext, source_id: u64, ms: i64) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            ctx.sources[i].set_sync_offset(ms)
+            ctx.signals.emit_int(SIGNAL_SOURCE_AUDIO_SYNC_OFFSET, source_id, "offset", ms)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.add_source_filter(mut ctx: ObsContext, source_id: u64, filter_type: str, name: str, settings: Data) -> Option<u64> {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            let id = ctx.sources[i].add_filter(filter_type, name, settings)
+            let p = Data.new()
+            p.set_int("filter_id", id.to_i64())
+            ctx.signals.emit(SIGNAL_SOURCE_FILTER_ADD, source_id, p)
+            .Some(id)
+        },
+        .None => .None,
+    }
+}
+
+pub fn ObsContext.remove_source_filter(mut ctx: ObsContext, source_id: u64, filter_id: u64) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            let ok = ctx.sources[i].remove_filter(filter_id)
+            if ok {
+                ctx.signals.emit_int(SIGNAL_SOURCE_FILTER_REMOVE, source_id, "filter_id", filter_id.to_i64())
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.set_filter_enabled(mut ctx: ObsContext, source_id: u64, filter_id: u64, enabled: bool) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            let ok = ctx.sources[i].set_filter_enabled(filter_id, enabled)
+            if ok {
+                let p = Data.new()
+                p.set_int("filter_id", filter_id.to_i64())
+                p.set_bool("filter_enabled", enabled)
+                ctx.signals.emit(SIGNAL_SOURCE_FILTER_ENABLE, source_id, p)
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+pub fn ObsContext.update_filter_settings(mut ctx: ObsContext, source_id: u64, filter_id: u64, settings: Data) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => ctx.sources[i].update_filter_settings(filter_id, settings),
+        .None => false,
+    }
+}
+
+pub fn ObsContext.move_filter(mut ctx: ObsContext, source_id: u64, filter_id: u64, movement: OrderMovement) -> bool {
+    match ctx.source_index(source_id) {
+        .Some(i) => {
+            let ok = ctx.sources[i].move_filter(filter_id, movement)
+            if ok {
+                ctx.signals.emit_int(SIGNAL_SOURCE_FILTER_REORDER, source_id, "filter_id", filter_id.to_i64())
+            }
+            ok
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Program / preview / studio mode
+// ---------------------------------------------------------------------------
+
+priv fn emit_program_scene_changed(mut ctx: ObsContext, scene_id: u64) {
+    ctx.signals.emit_int(SIGNAL_PROGRAM_SCENE_CHANGED, scene_id, "scene_id", scene_id.to_i64())
+}
+
+pub fn ObsContext.set_preview_scene(mut ctx: ObsContext, scene_id: u64) -> bool {
+    if ctx.scene_index(scene_id) is .None { return false }
+    ctx.preview_scene_id = scene_id
+    ctx.signals.emit_int(SIGNAL_PREVIEW_SCENE_CHANGED, scene_id, "scene_id", scene_id.to_i64())
+    true
+}
+
+/// Select a scene from the Scenes dock: preview in studio mode, program otherwise.
+pub fn ObsContext.select_scene(mut ctx: ObsContext, scene_id: u64) -> bool {
+    if ctx.studio_mode {
+        ctx.set_preview_scene(scene_id)
+    } else {
+        ctx.set_program_scene(scene_id)
+    }
+}
+
+/// Switch the program scene using the active transition (instant for Cut).
+pub fn ObsContext.set_program_scene(mut ctx: ObsContext, scene_id: u64) -> bool {
+    if ctx.scene_index(scene_id) is .None { return false }
+    ctx.start_transition_to(scene_id)
+}
+
+/// Start a transition from the current program scene to `target_scene_id`.
+pub fn ObsContext.start_transition_to(mut ctx: ObsContext, target_scene_id: u64) -> bool {
+    if ctx.scene_index(target_scene_id) is .None { return false }
+    let instant = true
+    let dur: u32 = 0
+    match ctx.transition_index(ctx.active_transition_id) {
+        .Some(ti) => {
+            let kind = ctx.transitions[ti].kind
+            dur = ctx.transitions[ti].duration()
+            if kind != .Cut && dur > 0 { instant = false }
+        },
+        .None => {},
+    }
+    if instant {
+        ctx.program_scene_id = target_scene_id
+        if !ctx.studio_mode { ctx.preview_scene_id = target_scene_id }
+        ctx.pending_program_scene_id = 0
+        ctx.transition_active = false
+        ctx.transition_mix = 1.0
+        emit_program_scene_changed(mut ctx, target_scene_id)
+        return true
+    }
+    ctx.transition_from_scene_id = ctx.program_scene_id
+    ctx.pending_program_scene_id = target_scene_id
+    ctx.transition_active = true
+    ctx.transition_mix = 0.0
+    match ctx.transition_index(ctx.active_transition_id) {
+        .Some(ti) => {
+            ctx.transitions[ti].start(dur)
+            let p = Data.new()
+            p.set_int("duration", dur.to_i64())
+            ctx.signals.emit(SIGNAL_TRANSITION_START, ctx.active_transition_id, p)
+        },
+        .None => {},
+    }
+    true
+}
+
+/// Studio mode: run the transition from program to preview.
+pub fn ObsContext.trigger_studio_transition(mut ctx: ObsContext) -> bool {
+    if !ctx.studio_mode { return false }
+    let target = ctx.preview_scene_id
+    ctx.start_transition_to(target)
+}
+
+pub fn ObsContext.set_studio_mode(mut ctx: ObsContext, enabled: bool) {
+    ctx.studio_mode = enabled
+    ctx.preview_scene_id = ctx.program_scene_id
+    let p = Data.new()
+    p.set_bool("studio_mode", enabled)
+    ctx.signals.emit(SIGNAL_STUDIO_MODE_CHANGED, 0, p)
+}
+
+pub fn ObsContext.set_video_settings(mut ctx: ObsContext, v: VideoSettings) { ctx.video = v.clone() }
+
+pub fn ObsContext.set_audio_settings(mut ctx: ObsContext, a: AudioSettings) { ctx.audio = a.clone() }
+
+/// Advance the context by one frame: timers, transition progress, source animation.
+pub fn ObsContext.advance(mut ctx: ObsContext, dt_ms: f32) {
+    ctx.tick += 1
+    if ctx.recording { ctx.recording_ms += dt_ms.to_u64() }
+    if ctx.streaming { ctx.streaming_ms += dt_ms.to_u64() }
+    if ctx.transition_active {
+        match ctx.transition_index(ctx.active_transition_id) {
+            .Some(ti) => {
+                let still = ctx.transitions[ti].update(dt_ms)
+                ctx.transition_mix = ctx.transitions[ti].mix
+                if !still {
+                    ctx.transition_active = false
+                    ctx.transition_mix = 1.0
+                    let tid = ctx.active_transition_id
+                    ctx.signals.emit_simple(SIGNAL_TRANSITION_STOP, tid)
+                    if ctx.pending_program_scene_id != 0 {
+                        ctx.program_scene_id = ctx.pending_program_scene_id
+                        ctx.pending_program_scene_id = 0
+                        if !ctx.studio_mode { ctx.preview_scene_id = ctx.program_scene_id }
+                        let pid = ctx.program_scene_id
+                        emit_program_scene_changed(mut ctx, pid)
+                    }
+                }
+            },
+            .None => {
+                ctx.transition_active = false
+                ctx.transition_mix = 1.0
+            },
+        }
+    }
+    for i in 0..ctx.sources.len() {
+        ctx.sources[i].advance(dt_ms)
+    }
+}
+
+/// Start/stop bookkeeping for recording and streaming timers.
+pub fn ObsContext.mark_recording(mut ctx: ObsContext, active: bool) {
+    ctx.recording = active
+    if active {
+        ctx.recording_ms = 0
+        ctx.signals.emit_simple(SIGNAL_RECORD_START, 0)
+    } else {
+        ctx.signals.emit_simple(SIGNAL_RECORD_STOP, 0)
+    }
+}
+
+pub fn ObsContext.mark_streaming(mut ctx: ObsContext, active: bool) {
+    ctx.streaming = active
+    if active {
+        ctx.streaming_ms = 0
+        ctx.signals.emit_simple(SIGNAL_STREAM_START, 0)
+    } else {
+        ctx.signals.emit_simple(SIGNAL_STREAM_STOP, 0)
+    }
+}
+
+test "context creates default scene and transition" {
+    let ctx = ObsContext.new()
+    assert ctx.scenes.len() == 1
+    assert ctx.transitions.len() == 2
+    assert ctx.program_scene_id == ctx.scenes[0].id
+    let active = ctx.get_transition(ctx.active_transition_id) ?? make_transition(0, "", "cut_transition", Data.new())
+    assert active.kind == .Fade
+    assert ctx.registry.has("color_source") && ctx.registry.has("fade_transition")
+    assert ctx.hotkeys.count() == 9
+}
+
+test "context sources, scenes and scene items" {
+    let ctx = ObsContext.new()
+    let scene_a = ctx.program_scene_id
+    let scene_b = ctx.add_scene("Scene 2")
+    assert ctx.scenes.len() == 2
+    let red = ctx.add_source("Red", "color_source", {
+        let d = Data.new()
+        d.set_int("color", 0xFF0000FF)
+        d.set_int("width", 640)
+        d.set_int("height", 360)
+        d
+    })
+    let img = ctx.add_source("Image", "image_source", Data.new())
+    assert ctx.sources.len() == 4
+    assert ctx.source_name(red) == "Red"
+    assert ctx.find_source_by_name("Image") is .Some(id) && id == img
+    let item = ctx.add_scene_item(scene_a, red) ?? 0
+    assert item != 0
+    assert ctx.add_scene_item(scene_a, 9999) is .None
+    assert ctx.add_scene_item(scene_a, img) is .Some(_)
+    assert ctx.scenes[ctx.scene_index(scene_a) ?? 0].item_count() == 2
+    assert ctx.set_item_visible(scene_a, item, false)
+    let sc1 = ctx.get_scene(scene_a) ?? Scene.new(0, "")
+    assert !sc1.items[0].visible
+    assert ctx.move_item(scene_a, item, .Top)
+    let sc2 = ctx.get_scene(scene_a) ?? Scene.new(0, "")
+    assert sc2.items[1].id == item
+    assert ctx.signals.count(SIGNAL_SCENE_ITEM_ORDER, scene_a) == 1
+    assert ctx.set_item_transform(scene_a, item, TransformInfo { pos: Vec2 { x: 10.0, y: 20.0 }, scale: Vec2 { x: 2.0, y: 2.0 }, alignment: ALIGN_TOP_LEFT, ..TransformInfo {} })
+    assert ctx.signals.count(SIGNAL_SCENE_ITEM_TRANSFORM, scene_a) == 1
+    assert ctx.remove_scene_item(scene_a, item)
+    assert ctx.scenes[ctx.scene_index(scene_a) ?? 0].item_count() == 1
+    assert ctx.remove_source(img)
+    assert ctx.scenes[ctx.scene_index(scene_a) ?? 0].item_count() == 0
+    assert ctx.rename_source(red, "Green")
+    assert ctx.source_name(red) == "Green"
+    assert ctx.set_program_scene(scene_b)
+    // Fade transition: program switches only after the transition completes.
+    assert ctx.program_scene_id == scene_a && ctx.transition_active
+    ctx.advance(150.0)
+    assert (ctx.transition_mix - 0.5).abs() < 0.01
+    ctx.advance(200.0)
+    assert !ctx.transition_active && ctx.program_scene_id == scene_b
+    assert ctx.signals.count(SIGNAL_PROGRAM_SCENE_CHANGED, 0) == 1
+    assert ctx.signals.count(SIGNAL_TRANSITION_START, 0) == 1
+    assert ctx.signals.count(SIGNAL_TRANSITION_STOP, 0) == 1
+}
+
+test "studio mode, cut transition and source controls" {
+    let ctx = ObsContext.new()
+    let scene_a = ctx.program_scene_id
+    let scene_b = ctx.add_scene("Scene 2")
+    ctx.set_studio_mode(true)
+    assert ctx.studio_mode && ctx.preview_scene_id == scene_a
+    assert ctx.select_scene(scene_b)
+    assert ctx.preview_scene_id == scene_b && ctx.program_scene_id == scene_a
+    assert ctx.trigger_studio_transition()
+    assert ctx.transition_active
+    ctx.advance(400.0)
+    assert ctx.program_scene_id == scene_b && ctx.preview_scene_id == scene_b
+    ctx.set_studio_mode(false)
+    let cut = ctx.find_transition_by_name("Cut") ?? 0
+    assert ctx.set_active_transition(cut)
+    assert ctx.set_program_scene(scene_a)
+    assert ctx.program_scene_id == scene_a && !ctx.transition_active
+    let tone = ctx.add_source("Tone", "tone_source", Data.new())
+    assert ctx.set_source_mute(tone, true)
+    assert ctx.signals.count(SIGNAL_SOURCE_MUTE, tone) == 1
+    assert ctx.set_source_volume_db(tone, -6.0)
+    assert ctx.signals.count(SIGNAL_SOURCE_VOLUME, tone) == 1
+    let fid = ctx.add_source_filter(tone, "gain_filter", "Gain", Data.new()) ?? 0
+    assert fid != 0
+    assert ctx.set_filter_enabled(tone, fid, false)
+    assert ctx.signals.count(SIGNAL_SOURCE_FILTER_ENABLE, tone) == 1
+    assert ctx.remove_source_filter(tone, fid)
+    ctx.mark_recording(true)
+    ctx.advance(1000.0)
+    assert ctx.recording && ctx.recording_ms == 1000
+    ctx.mark_recording(false)
+    assert ctx.signals.count(SIGNAL_RECORD_START, 0) == 1
+    assert ctx.signals.count(SIGNAL_RECORD_STOP, 0) == 1
+}
+
+test "prepare_all loads filter masks and LUTs and path changes clear stale assets" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/assets") ?? ()
+        let png = encode_png_frame(Frame.filled(4, 4, 255, 0, 0, 255))
+        let _ = write_file_bytes("/assets/mask.png", png)
+        let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+        let _ = write_file_bytes("/assets/lut.cube", std.bytes.of_str(cube))
+        let ctx = ObsContext.new()
+        let red = ctx.add_source("Red", "color_source", Data.new())
+        let _ = ctx.add_source_filter(red, "mask_filter_v2", "Mask", {
+            let d = Data.new()
+            d.set_string("type", "mask_image_filter.effect")
+            d.set_string("image_path", "/assets/mask.png")
+            d
+        })
+        let _ = ctx.add_source_filter(red, "clut_filter", "LUT", {
+            let d = Data.new()
+            d.set_string("image_path", "/assets/lut.cube")
+            d
+        })
+        ctx.prepare_all()
+        let src = ctx.get_source(red) ?? Source.new(0, "", "")
+        assert src.filters[0].mask_image is .Some(_)
+        assert src.filters[1].lut is .Some(_)
+
+        let img = ctx.add_source("Img", "image_source", {
+            let d = Data.new()
+            d.set_string("file", "/assets/mask.png")
+            d
+        })
+        ctx.prepare_all()
+        let before = ctx.get_source(img) ?? Source.new(0, "", "")
+        assert before.loaded_image is .Some(_)
+        let _ = write_file_bytes("/assets/other.png", encode_png_frame(Frame.filled(6, 4, 0, 255, 0, 255)))
+        let upd = Data.new()
+        upd.set_string("file", "/assets/other.png")
+        assert ctx.update_source_settings(img, upd)
+        let after = ctx.get_source(img) ?? Source.new(0, "", "")
+        assert after.loaded_image is .None && after.assets_dirty
+        ctx.prepare_dirty_sources()
+        let reloaded = ctx.get_source(img) ?? Source.new(0, "", "")
+        assert reloaded.loaded_image is .Some(_)
+        assert reloaded.width == 6 && reloaded.height == 4 && !reloaded.assets_dirty
+    }
+}

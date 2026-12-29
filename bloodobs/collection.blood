@@ -1,0 +1,552 @@
+/// Scene collection and profile persistence (the JSON documents OBS keeps in
+/// `%APPDATA%/obs-studio/basic/scenes` and `.../basic/profiles`).
+/// BloodOBS uses an OBS-shaped layout: every source carries its settings,
+/// filters and (for scenes and groups) its scene items with transforms.
+namespace bloodobs
+
+pub const COLLECTION_FORMAT: str = "bloodobs.scene_collection/1"
+pub const PROFILE_FORMAT: str = "bloodobs.profile/1"
+
+priv fn cs_from_name(name: str) -> obs.VideoColorspace {
+    match name {
+        "601" => .Cs601,
+        "709" => .Cs709,
+        "sRGB" => .Srgb,
+        "2100PQ" => .Cs2100Pq,
+        "2100HLG" => .Cs2100Hlg,
+        _ => .Default,
+    }
+}
+
+priv fn range_from_name(name: str) -> obs.VideoRange {
+    match name {
+        "Partial" => .Partial,
+        "Full" => .Full,
+        _ => .Default,
+    }
+}
+
+priv fn monitor_name(m: obs.MonitorType) -> str {
+    match m {
+        .None => "none",
+        .MonitorOnly => "monitor_only",
+        .MonitorAndOutput => "monitor_and_output",
+    }
+}
+
+priv fn monitor_from_name(name: str) -> obs.MonitorType {
+    match name {
+        "monitor_only" => .MonitorOnly,
+        "monitor_and_output" => .MonitorAndOutput,
+        _ => .None,
+    }
+}
+
+pub fn video_to_data(v: obs.VideoSettings) -> obs.Data {
+    let d = obs.Data.new()
+    d.set_int("baseWidth", v.base_width.to_i64())
+    d.set_int("baseHeight", v.base_height.to_i64())
+    d.set_int("outputWidth", v.output_width.to_i64())
+    d.set_int("outputHeight", v.output_height.to_i64())
+    d.set_int("fpsNum", v.fps_num.to_i64())
+    d.set_int("fpsDen", v.fps_den.to_i64())
+    d.set_string("format", obs.video_format_name(v.format))
+    d.set_string("colorspace", obs.colorspace_name(v.colorspace))
+    d.set_string("range", obs.range_name(v.range))
+    d.set_string("scaleType", obs.scale_type_name(v.scale_type))
+    d
+}
+
+pub fn video_from_data(d: obs.Data) -> obs.VideoSettings {
+    let v = obs.VideoSettings {}
+    v.base_width = std.num.clamp(d.get_int_or("baseWidth", 1920), 1, 16384).to_u32()
+    v.base_height = std.num.clamp(d.get_int_or("baseHeight", 1080), 1, 16384).to_u32()
+    v.output_width = std.num.clamp(d.get_int_or("outputWidth", 1920), 1, 16384).to_u32()
+    v.output_height = std.num.clamp(d.get_int_or("outputHeight", 1080), 1, 16384).to_u32()
+    v.fps_num = std.num.clamp(d.get_int_or("fpsNum", 60), 1, 1000).to_u32()
+    v.fps_den = std.num.clamp(d.get_int_or("fpsDen", 1), 1, 1000).to_u32()
+    v.format = obs.video_format_from_name(d.get_string_or("format", "NV12"))
+    v.colorspace = cs_from_name(d.get_string_or("colorspace", "709"))
+    v.range = range_from_name(d.get_string_or("range", "Partial"))
+    v.scale_type = obs.scale_type_from_name(d.get_string_or("scaleType", "bicubic"))
+    v
+}
+
+pub fn audio_to_data(a: obs.AudioSettings) -> obs.Data {
+    let d = obs.Data.new()
+    d.set_int("sampleRate", a.sample_rate.to_i64())
+    d.set_int("channels", obs.speaker_channels(a.speakers).to_i64())
+    d
+}
+
+pub fn audio_from_data(d: obs.Data) -> obs.AudioSettings {
+    let a = obs.AudioSettings {}
+    a.sample_rate = std.num.clamp(d.get_int_or("sampleRate", 48000), 8000, 192000).to_u32()
+    a.speakers = obs.speakers_from_channels(std.num.clamp(d.get_int_or("channels", 2), 1, 8).to_u32())
+    a
+}
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+pub fn filter_to_data(f: obs.Filter) -> obs.Data {
+    let d = obs.Data.new()
+    d.set_string("name", f.name)
+    d.set_string("type", f.filter_type)
+    d.set_bool("enabled", f.enabled)
+    d.set_obj("settings", f.settings.clone())
+    d
+}
+
+pub fn filter_from_data(d: obs.Data) -> (str, str, bool, obs.Data) {
+    (d.get_string_or("name", "Filter"), d.get_string_or("type", "crop_filter"), d.get_bool_or("enabled", true), d.get_obj("settings"))
+}
+
+// ---------------------------------------------------------------------------
+// Scene items
+// ---------------------------------------------------------------------------
+
+pub fn item_to_data(item: obs.SceneItem, source_name: str) -> obs.Data {
+    let t = item.transform
+    let d = obs.Data.new()
+    d.set_string("name", source_name)
+    d.set_bool("visible", item.visible)
+    d.set_bool("locked", item.locked)
+    d.set_double("posX", t.pos.x.to_f64())
+    d.set_double("posY", t.pos.y.to_f64())
+    d.set_double("rot", t.rot.to_f64())
+    d.set_double("scaleX", t.scale.x.to_f64())
+    d.set_double("scaleY", t.scale.y.to_f64())
+    d.set_int("alignment", t.alignment.to_i64())
+    d.set_string("boundsType", obs.bounds_type_name(t.bounds_type))
+    d.set_int("boundsAlignment", t.bounds_alignment.to_i64())
+    d.set_double("boundsWidth", t.bounds.x.to_f64())
+    d.set_double("boundsHeight", t.bounds.y.to_f64())
+    d.set_bool("cropToBounds", t.crop_to_bounds)
+    d.set_int("cropLeft", item.crop.left.to_i64())
+    d.set_int("cropTop", item.crop.top.to_i64())
+    d.set_int("cropRight", item.crop.right.to_i64())
+    d.set_int("cropBottom", item.crop.bottom.to_i64())
+    d.set_string("blendType", obs.blending_type_name(item.blend_type))
+    d.set_string("scaleFilter", obs.scale_type_name(item.scale_filter))
+    d.set_bool("showTransition", item.show_transition)
+    d
+}
+
+pub fn item_from_data(d: obs.Data) -> (obs.TransformInfo, obs.Crop, obs.BlendingType, obs.ScaleType, bool, bool, bool) {
+    let t = obs.TransformInfo {}
+    t.pos.x = d.get_double_or("posX", 0.0).to_f32()
+    t.pos.y = d.get_double_or("posY", 0.0).to_f32()
+    t.rot = d.get_double_or("rot", 0.0).to_f32()
+    t.scale.x = d.get_double_or("scaleX", 1.0).to_f32()
+    t.scale.y = d.get_double_or("scaleY", 1.0).to_f32()
+    t.alignment = std.num.clamp(d.get_int_or("alignment", 0), 0, 15).to_u32()
+    t.bounds_type = obs.bounds_type_from_name(d.get_string_or("boundsType", "none"))
+    t.bounds_alignment = std.num.clamp(d.get_int_or("boundsAlignment", 0), 0, 15).to_u32()
+    t.bounds.x = d.get_double_or("boundsWidth", 0.0).to_f32()
+    t.bounds.y = d.get_double_or("boundsHeight", 0.0).to_f32()
+    t.crop_to_bounds = d.get_bool_or("cropToBounds", false)
+    let c = obs.Crop {}
+    c.left = std.num.clamp(d.get_int_or("cropLeft", 0), 0, 100000).to_u32()
+    c.top = std.num.clamp(d.get_int_or("cropTop", 0), 0, 100000).to_u32()
+    c.right = std.num.clamp(d.get_int_or("cropRight", 0), 0, 100000).to_u32()
+    c.bottom = std.num.clamp(d.get_int_or("cropBottom", 0), 0, 100000).to_u32()
+    let blend = obs.blending_type_from_name(d.get_string_or("blendType", "normal"))
+    let sf = obs.scale_type_from_name(d.get_string_or("scaleFilter", "disable"))
+    (t, c, blend, sf, d.get_bool_or("visible", true), d.get_bool_or("locked", false), d.get_bool_or("showTransition", true))
+}
+
+// ---------------------------------------------------------------------------
+// Sources and scenes
+// ---------------------------------------------------------------------------
+
+pub fn source_to_data(ctx: obs.ObsContext, s: obs.Source) -> obs.Data {
+    let d = obs.Data.new()
+    d.set_string("name", s.name)
+    d.set_string("id", s.source_type)
+    d.set_string("uuid", s.uuid)
+    d.set_obj("settings", s.settings.clone())
+    d.set_bool("muted", s.muted)
+    d.set_double("volumeDb", s.volume_db.to_f64())
+    d.set_double("balance", s.balance.to_f64())
+    d.set_int("syncOffsetMs", s.sync_offset_ms)
+    d.set_string("monitorType", monitor_name(s.monitor_type))
+    let filters: Vec<obs.DataValue> = Vec.new()
+    for f in s.filters {
+        filters.push(.Object(filter_to_data(f)))
+    }
+    d.set_array("filters", move filters)
+    let is_scene = s.source_type == "scene" || s.source_type == "group"
+    if is_scene {
+        match ctx.get_scene(s.id) {
+            .Some(sc) => {
+                if s.source_type == "group" {
+                    d.set_int("width", sc.width.to_i64())
+                    d.set_int("height", sc.height.to_i64())
+                }
+                let items: Vec<obs.DataValue> = Vec.new()
+                for it in sc.items {
+                    items.push(.Object(item_to_data(it, ctx.source_name(it.source_id))))
+                }
+                d.set_array("items", move items)
+            },
+            .None => {},
+        }
+    }
+    d
+}
+
+/// Serialize the whole context as a BloodOBS scene collection JSON document.
+pub fn collection_to_json(ctx: obs.ObsContext) -> str {
+    let root = obs.Data.new()
+    root.set_string("format", COLLECTION_FORMAT)
+    root.set_string("name", ctx.collection_name)
+    root.set_string("currentScene", ctx.source_name(ctx.program_scene_id))
+    root.set_string("currentProgramScene", ctx.source_name(ctx.program_scene_id))
+    root.set_string("currentPreviewScene", ctx.source_name(ctx.preview_scene_id))
+    root.set_bool("studioMode", ctx.studio_mode)
+    root.set_obj("video", video_to_data(ctx.video))
+    root.set_obj("audio", audio_to_data(ctx.audio))
+    root.set_string("currentTransition", match ctx.get_transition(ctx.active_transition_id) {
+        .Some(t) => t.name.clone(),
+        .None => "",
+    })
+    let trs: Vec<obs.DataValue> = Vec.new()
+    for t in ctx.transitions {
+        let e = obs.Data.new()
+        e.set_string("name", t.name)
+        e.set_string("id", t.transition_type)
+        e.set_obj("settings", t.settings.clone())
+        trs.push(.Object(e))
+    }
+    root.set_array("transitions", move trs)
+    let srcs: Vec<obs.DataValue> = Vec.new()
+    for s in ctx.sources {
+        srcs.push(.Object(source_to_data(ctx, s)))
+    }
+    root.set_array("sources", move srcs)
+    root.to_json()
+}
+
+/// Load a scene collection JSON document into a fresh context. The returned
+/// context has assets loaded (images, media, stinger frames) already.
+pub fn collection_from_json(text: str) -> Option<obs.ObsContext> needs { std.sys.Fs } {
+    let root = obs.Data.from_json(text) catch { obs.JsonError { .. } => return .None }
+    if !root.has("sources") { return .None }
+    let ctx = obs.ObsContext.new()
+    // Clear the default collection.
+    while ctx.sources.len() > 0 {
+        let sid = ctx.sources[0].id
+        let _ = ctx.remove_source(sid)
+    }
+    while ctx.transitions.len() > 1 {
+        let tid = ctx.transitions[0].id
+        let _ = ctx.remove_transition(tid)
+    }
+    ctx.transitions.clear()
+    ctx.next_transition_id = 1
+    ctx.collection_name = root.get_string_or("name", "Untitled")
+    ctx.set_video_settings(video_from_data(root.get_obj("video")))
+    ctx.set_audio_settings(audio_from_data(root.get_obj("audio")))
+    // Transitions first so the active one can be selected.
+    for tv in root.get_array("transitions") {
+        match tv {
+            .Object(td) => {
+                let _ = ctx.add_transition(td.get_string_or("name", "Transition"), td.get_string_or("id", "cut_transition"), td.get_obj("settings"))
+            },
+            _ => {},
+        }
+    }
+    if ctx.transitions.len() == 0 {
+        let _ = ctx.add_transition("Cut", "cut_transition", obs.Data.new())
+    }
+    let active_name = root.get_string_or("currentTransition", "")
+    if active_name.len() > 0 {
+        match ctx.find_transition_by_name(active_name) {
+            .Some(tid) => { let _ = ctx.set_active_transition(tid) },
+            .None => {},
+        }
+    }
+    // Sources and scenes.
+    for sv in root.get_array("sources") {
+        match sv {
+            .Object(sd) => {
+                let name = sd.get_string_or("name", "Source")
+                let kind = sd.get_string_or("id", "color_source")
+                let settings = sd.get_obj("settings")
+                let sid = if kind == "scene" {
+                    ctx.add_scene(name)
+                } else if kind == "group" {
+                    ctx.add_group(name, std.num.clamp(sd.get_int_or("width", 0), 0, 16384).to_u32(), std.num.clamp(sd.get_int_or("height", 0), 0, 16384).to_u32())
+                } else {
+                    ctx.add_source(name, kind, settings)
+                }
+                if kind == "scene" || kind == "group" {
+                    let _ = ctx.update_source_settings(sid, settings)
+                }
+                if sd.get_bool_or("muted", false) { let _ = ctx.set_source_mute(sid, true) }
+                let vol = sd.get_double_or("volumeDb", 0.0).to_f32()
+                if vol != 0.0 { let _ = ctx.set_source_volume_db(sid, vol) }
+                let bal = sd.get_double_or("balance", 0.5).to_f32()
+                if bal != 0.5 { let _ = ctx.set_source_balance(sid, bal) }
+                let sync = sd.get_int_or("syncOffsetMs", 0)
+                if sync != 0 { let _ = ctx.set_source_sync_offset(sid, sync) }
+                let mon = monitor_from_name(sd.get_string_or("monitorType", "none"))
+                if mon != .None {
+                    match ctx.source_index(sid) {
+                        .Some(i) => ctx.sources[i].set_monitor_type(mon),
+                        .None => {},
+                    }
+                }
+                for fv in sd.get_array("filters") {
+                    match fv {
+                        .Object(fd) => {
+                            let (fname, ftype, fenabled, fsettings) = filter_from_data(fd)
+                            match ctx.add_source_filter(sid, ftype, fname, fsettings) {
+                                .Some(fid) => { if !fenabled { let _ = ctx.set_filter_enabled(sid, fid, false) } },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    // Scene items in a second pass so forward references resolve by name.
+    for sv in root.get_array("sources") {
+        match sv {
+            .Object(sd) => {
+                let name = sd.get_string_or("name", "Source")
+                let kind = sd.get_string_or("id", "color_source")
+                if kind != "scene" && kind != "group" { continue }
+                let scene_id = ctx.find_scene_by_name(name) ?? 0
+                if scene_id == 0 { continue }
+                for iv in sd.get_array("items") {
+                    match iv {
+                        .Object(id) => {
+                            let sname = id.get_string_or("name", "")
+                            match ctx.find_source_by_name(sname) {
+                                .Some(src_id) => match ctx.add_scene_item(scene_id, src_id) {
+                                    .Some(iid) => {
+                                        let (t, c, blend, sf, visible, locked, show_tr) = item_from_data(id)
+                                        let _ = ctx.set_item_transform(scene_id, iid, t)
+                                        let _ = ctx.set_item_crop(scene_id, iid, c)
+                                        let _ = ctx.set_item_blend_type(scene_id, iid, blend)
+                                        let _ = ctx.set_item_scale_filter(scene_id, iid, sf)
+                                        if !visible { let _ = ctx.set_item_visible(scene_id, iid, false) }
+                                        if locked { let _ = ctx.set_item_locked(scene_id, iid, true) }
+                                        if !show_tr {
+                                            match ctx.scene_index(scene_id) {
+                                                .Some(si) => {
+                                                    match ctx.scenes[si].item_index(iid) {
+                                                        .Some(ii) => { ctx.scenes[si].items[ii].show_transition = false },
+                                                        .None => {},
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    // Current scenes.
+    let prog_name = root.get_string_or("currentProgramScene", root.get_string_or("currentScene", ""))
+    if prog_name.len() > 0 {
+        match ctx.find_scene_by_name(prog_name) {
+            .Some(sid) => {
+                ctx.program_scene_id = sid
+                ctx.preview_scene_id = sid
+            },
+            .None => {},
+        }
+    }
+    let prev_name = root.get_string_or("currentPreviewScene", "")
+    if prev_name.len() > 0 {
+        match ctx.find_scene_by_name(prev_name) {
+            .Some(sid) => ctx.preview_scene_id = sid,
+            .None => {},
+        }
+    }
+    if root.get_bool_or("studioMode", false) { ctx.studio_mode = true }
+    if ctx.sources.len() > 0 {
+        ctx.prepare_all()
+    }
+    .Some(ctx)
+}
+
+/// Write a scene collection JSON file (creating parent directories).
+pub fn save_scene_collection(ctx: obs.ObsContext, path: str) -> bool needs { std.sys.Fs } {
+    let text = collection_to_json(ctx)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Read a scene collection JSON file.
+pub fn load_scene_collection(path: str) -> Option<obs.ObsContext> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    collection_from_json(text)
+}
+
+// ---------------------------------------------------------------------------
+// Profile (video, audio and output settings)
+// ---------------------------------------------------------------------------
+
+pub fn profile_to_json(ctx: obs.ObsContext) -> str {
+    let root = obs.Data.new()
+    root.set_string("format", PROFILE_FORMAT)
+    root.set_string("name", ctx.profile_name)
+    root.set_obj("video", video_to_data(ctx.video))
+    root.set_obj("audio", audio_to_data(ctx.audio))
+    root.to_json()
+}
+
+pub fn apply_profile_json(mut ctx: obs.ObsContext, text: str) -> bool {
+    let root = obs.Data.from_json(text) catch { obs.JsonError { .. } => return false }
+    if root.has("video") { ctx.set_video_settings(video_from_data(root.get_obj("video"))) }
+    if root.has("audio") { ctx.set_audio_settings(audio_from_data(root.get_obj("audio"))) }
+    if root.has("name") { ctx.profile_name = root.get_string_or("name", "Untitled") }
+    true
+}
+
+pub fn save_profile(ctx: obs.ObsContext, path: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(profile_to_json(ctx))
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn load_profile_file(mut ctx: obs.ObsContext, path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
+    apply_profile_json(mut ctx, text)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn demo_collection_ctx() -> obs.ObsContext {
+    let ctx = obs.ObsContext.new()
+    let intro = ctx.add_scene("Intro")
+    let c1 = obs.Data.new()
+    c1.set_int("color", 0x203040FF)
+    let bg = ctx.add_source("Background", "color_source", c1)
+    let _ = ctx.add_scene_item(intro, bg)
+    let t1 = obs.Data.new()
+    t1.set_string("text", "BloodOBS")
+    let title = ctx.add_source("Title", "text_gdiplus", t1)
+    let iid = ctx.add_scene_item(intro, title) ?? 0
+    let _ = ctx.set_item_transform(intro, iid, {
+        let t = obs.TransformInfo {}
+        t.pos.x = 960.0
+        t.pos.y = 540.0
+        t
+    })
+    let _ = ctx.add_source_filter(bg, "color_correction_filter", "Brighten", {
+        let f = obs.Data.new()
+        f.set_double("brightness", 0.1)
+        f
+    })
+    let _ = ctx.set_source_volume_db(title, -6.0)
+    let _ = ctx.set_source_mute(bg, true)
+    let _ = ctx.add_transition("Wipe", "wipe_transition", {
+        let s = obs.Data.new()
+        s.set_int("duration", 500)
+        s
+    })
+    let _ = ctx.set_active_transition(ctx.find_transition_by_name("Wipe") ?? ctx.active_transition_id)
+    ctx.program_scene_id = intro
+    ctx.preview_scene_id = intro
+    ctx.studio_mode = true
+    ctx.collection_name = "Demo"
+    ctx.profile_name = "Demo Profile"
+    ctx.video.base_width = 1280
+    ctx.video.base_height = 720
+    ctx.video.output_width = 1280
+    ctx.video.output_height = 720
+    ctx.video.fps_num = 30
+    ctx.audio.sample_rate = 44100
+    ctx
+}
+
+test "scene collection round trip preserves scenes, items, filters and audio state" {
+    provide { std.sys.MemFs() } {
+        let ctx = demo_collection_ctx()
+        let json = collection_to_json(ctx)
+        assert std.text.contains(json, "\"format\":\"bloodobs.scene_collection/1\"")
+        let loaded = collection_from_json(json) ?? return
+        assert loaded.scenes.len() == 2
+        assert loaded.collection_name == "Demo"
+        assert loaded.studio_mode
+        assert loaded.video.base_width == 1280 && loaded.video.fps_num == 30
+        assert loaded.audio.sample_rate == 44100
+        let intro = loaded.find_scene_by_name("Intro") ?? 0
+        assert intro > 0
+        let sc = loaded.get_scene(intro) ?? obs.Scene.new(0, "")
+        assert sc.items.len() == 2
+        let title_id = loaded.find_source_by_name("Title") ?? 0
+        let bg_id = loaded.find_source_by_name("Background") ?? 0
+        assert title_id > 0 && bg_id > 0
+        // Transform preserved.
+        let titem_id = sc.find_item_by_source(title_id) ?? 0
+        let titem = sc.find_item(titem_id) ?? obs.SceneItem {}
+        assert (titem.transform.pos.x - 960.0).abs() < 0.01 && (titem.transform.pos.y - 540.0).abs() < 0.01
+        // Audio state preserved.
+        let title = loaded.get_source(title_id) ?? obs.Source.new(0, "", "")
+        assert (title.volume_db + 6.0).abs() < 0.01
+        let bg = loaded.get_source(bg_id) ?? obs.Source.new(0, "", "")
+        assert bg.muted && bg.filters.len() == 1 && bg.filters[0].name == "Brighten"
+        assert (bg.filters[0].settings.get_double("brightness") - 0.1).abs() < 0.001
+        // Transitions and active transition.
+        assert loaded.transitions.len() == 3
+        let active = loaded.get_transition(loaded.active_transition_id) ?? obs.Transition {}
+        assert active.name == "Wipe" && active.duration_ms == 500
+        // Program scene restored.
+        assert loaded.source_name(loaded.program_scene_id) == "Intro"
+        assert loaded.source_name(loaded.preview_scene_id) == "Intro"
+    }
+}
+
+test "scene collection file save and load" {
+    provide { std.sys.MemFs() } {
+        let ctx = demo_collection_ctx()
+        let path = "/collections/demo.json"
+        std.sys.Fs.make_dir_all("/collections") catch { std.sys.IoError { .. } => { assert false } }
+        assert save_scene_collection(ctx, path)
+        let loaded = load_scene_collection(path) ?? return
+        assert loaded.sources.len() == ctx.sources.len()
+        assert loaded.transitions.len() == ctx.transitions.len()
+        // Missing file yields None.
+        assert load_scene_collection("/collections/missing.json") is .None
+        // Garbage yields None.
+        std.sys.Fs.write("/collections/bad.json", std.bytes.of_str("not json")) catch { std.sys.IoError { .. } => { assert false } }
+        assert load_scene_collection("/collections/bad.json") is .None
+    }
+}
+
+test "profile JSON round trip" {
+    let ctx = demo_collection_ctx()
+    let json = profile_to_json(ctx)
+    assert std.text.contains(json, "\"format\":\"bloodobs.profile/1\"")
+    let other = obs.ObsContext.new()
+    assert apply_profile_json(mut other, json)
+    assert other.video.base_width == 1280 && other.video.base_height == 720 && other.video.output_width == 1280
+    assert other.video.fps_num == 30 && other.audio.sample_rate == 44100
+    assert other.audio.speakers == .Stereo
+    assert other.profile_name == "Demo Profile"
+    // Bad profile text is rejected without touching the context.
+    assert !apply_profile_json(mut other, "{broken")
+    assert other.video.base_width == 1280
+}

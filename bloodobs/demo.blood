@@ -1,0 +1,167 @@
+/// Built-in demo scene collection shared by the CLI, the Studio UI and tests.
+/// It exercises the core source types: a color backdrop, an SMPTE bar test
+/// pattern with bounds scaling, two text layers and a synthesized audio tone.
+namespace bloodobs
+
+pub fn make_demo_context() -> obs.ObsContext {
+    let ctx = obs.ObsContext.new()
+    ctx.collection_name = "Demo Collection"
+    ctx.profile_name = "Demo Profile"
+    let main = ctx.find_scene_by_name("Scene") ?? 0
+    let _ = ctx.rename_source(main, "Main")
+
+    // Full-canvas color backdrop.
+    let bgd = obs.Data.new()
+    bgd.set_int("color", obs.rgba_to_abgr(24u8, 34u8, 58u8, 255u8).to_i64())
+    bgd.set_int("width", 1920)
+    bgd.set_int("height", 1080)
+    let bg = ctx.add_source("Backdrop", "color_source_v2", bgd)
+    let _ = ctx.add_scene_item(main, bg)
+
+    // SMPTE bars scaled into the lower right corner with bounds scaling.
+    let barsd = obs.Data.new()
+    barsd.set_string("pattern", "smpte_bars")
+    barsd.set_int("width", 640)
+    barsd.set_int("height", 360)
+    let bars = ctx.add_source("SMPTE Bars", "test_pattern", barsd)
+    let bars_item = ctx.add_scene_item(main, bars) ?? 0
+    let bt = obs.TransformInfo {}
+    bt.alignment = obs.ALIGN_TOP_LEFT
+    bt.pos.x = 1360.0
+    bt.pos.y = 730.0
+    bt.bounds_type = .ScaleInner
+    bt.bounds_alignment = obs.ALIGN_TOP_LEFT
+    bt.bounds.x = 480.0
+    bt.bounds.y = 270.0
+    let _ = ctx.set_item_transform(main, bars_item, bt)
+
+    // Title text.
+    let td = obs.Data.new()
+    td.set_string("text", "BloodOBS Studio")
+    td.set_obj("font", {
+        let f = obs.Data.new()
+        f.set_string("face", "Arial")
+        f.set_int("size", 72)
+        f
+    })
+    td.set_int("color", 0xFFFFFF)
+    td.set_bool("outline", true)
+    td.set_int("outline_size", 3)
+    td.set_int("outline_color", 0x000000)
+    td.set_string("align", "left")
+    td.set_string("valign", "top")
+    let title = ctx.add_source("Title", "text_gdiplus", td)
+    let title_item = ctx.add_scene_item(main, title) ?? 0
+    let tt = obs.TransformInfo {}
+    tt.alignment = obs.ALIGN_TOP_LEFT
+    tt.pos.x = 96.0
+    tt.pos.y = 96.0
+    let _ = ctx.set_item_transform(main, title_item, tt)
+
+    // Subtitle text.
+    let sd = obs.Data.new()
+    sd.set_string("text", "Software compositor - H.264 - WebSocket v5")
+    sd.set_obj("font", {
+        let f = obs.Data.new()
+        f.set_string("face", "Arial")
+        f.set_int("size", 28)
+        f
+    })
+    sd.set_int("color", obs.rgba_to_abgr(168u8, 200u8, 255u8, 255u8).to_i64())
+    sd.set_bool("outline", true)
+    sd.set_int("outline_size", 2)
+    sd.set_int("outline_color", 0x000000)
+    sd.set_string("align", "left")
+    sd.set_string("valign", "top")
+    let subtitle = ctx.add_source("Subtitle", "text_gdiplus", sd)
+    let sub_item = ctx.add_scene_item(main, subtitle) ?? 0
+    let st = obs.TransformInfo {}
+    st.alignment = obs.ALIGN_TOP_LEFT
+    st.pos.x = 100.0
+    st.pos.y = 196.0
+    let _ = ctx.set_item_transform(main, sub_item, st)
+
+    // A tone generator so the audio mixer has live content.
+    let toned = obs.Data.new()
+    toned.set_double("frequency", 440.0)
+    toned.set_double("volume", 0.25)
+    toned.set_string("waveform", "sine")
+    let tone = ctx.add_source("Tone 440Hz", "tone_source", toned)
+    let _ = ctx.add_scene_item(main, tone)
+
+    // Second scene: gradient test pattern with a title and a lower tone.
+    let intro = ctx.add_scene("Intro")
+    let gradd = obs.Data.new()
+    gradd.set_string("pattern", "gradient")
+    gradd.set_int("width", 1920)
+    gradd.set_int("height", 1080)
+    let grad = ctx.add_source("Gradient", "test_pattern", gradd)
+    let _ = ctx.add_scene_item(intro, grad)
+    let itd = obs.Data.new()
+    itd.set_string("text", "Intro")
+    itd.set_obj("font", {
+        let f = obs.Data.new()
+        f.set_string("face", "Arial")
+        f.set_int("size", 96)
+        f
+    })
+    itd.set_int("color", 0xFFFFFF)
+    itd.set_bool("outline", true)
+    itd.set_int("outline_size", 4)
+    itd.set_int("outline_color", 0x000000)
+    itd.set_string("align", "center")
+    itd.set_string("valign", "center")
+    itd.set_bool("extents", true)
+    itd.set_int("extents_cx", 960)
+    itd.set_int("extents_cy", 240)
+    let intro_title = ctx.add_source("Intro Title", "text_gdiplus", itd)
+    let it_item = ctx.add_scene_item(intro, intro_title) ?? 0
+    let itt = obs.TransformInfo {}
+    itt.alignment = obs.ALIGN_TOP_LEFT
+    itt.pos.x = 480.0
+    itt.pos.y = 420.0
+    let _ = ctx.set_item_transform(intro, it_item, itt)
+    let tone2d = obs.Data.new()
+    tone2d.set_double("frequency", 880.0)
+    tone2d.set_double("volume", 0.15)
+    tone2d.set_string("waveform", "triangle")
+    let tone2 = ctx.add_source("Tone 880Hz", "tone_source", tone2d)
+    let _ = ctx.add_scene_item(intro, tone2)
+
+    // Extra transitions.
+    let wiped = obs.Data.new()
+    wiped.set_int("duration", 600)
+    wiped.set_string("transition_type", "wipe")
+    let _ = ctx.add_transition("Wipe", "wipe_transition", wiped)
+    let _ = ctx.add_transition("Slide", "slide_transition", {
+        let s = obs.Data.new()
+        s.set_int("duration", 500)
+        s
+    })
+
+    ctx.program_scene_id = main
+    ctx.preview_scene_id = main
+    ctx
+}
+
+test "demo context renders video and audio" {
+    let ctx = make_demo_context()
+    assert ctx.scenes.len() == 2
+    assert ctx.sources.len() >= 8
+    assert ctx.find_scene_by_name("Main") is .Some(_)
+    assert ctx.find_scene_by_name("Intro") is .Some(_)
+    let frame = obs.render_program_frame(mut ctx, 0, 16.6667)
+    assert frame.width == 1920 && frame.height == 1080
+    // The center is the dark blue backdrop.
+    let px = frame.get_pixel(960, 540)
+    assert px.0 == 24 && px.1 == 34 && px.2 == 58
+    // The lower-right corner holds the SMPTE bars (not the backdrop anymore).
+    let bar_px = frame.get_pixel(1600, 860)
+    assert !(bar_px.0 == 24 && bar_px.1 == 34 && bar_px.2 == 58)
+    let audio = obs.mix_program_audio(mut ctx, 4800)
+    assert audio.frames == 4800
+    assert audio.peak() > 0.01
+    // Transitions are available.
+    assert ctx.find_transition_by_name("Wipe") is .Some(_)
+    assert ctx.find_transition_by_name("Slide") is .Some(_)
+}

@@ -1,0 +1,1350 @@
+/// Filter chain and the built-in OBS filters (plugins/obs-filters):
+/// crop, color correction, chroma/color/luma key, scale, scroll, sharpness,
+/// mask, CLUT, async delay, gain, noise gate, compressor, limiter, expander,
+/// basic EQ, polarity invert and noise suppression.
+namespace obs
+
+@derive(Copy, Eq, Show)
+pub enum FilterKind {
+    None
+    Crop
+    ColorCorrection
+    ChromaKey
+    ColorKey
+    LumaKey
+    Scale
+    Scroll
+    Sharpen
+    Mask
+    Lut
+    AsyncDelay
+    Gain
+    NoiseGate
+    Compressor
+    Limiter
+    Expander
+    Eq
+    InvertPolarity
+    NoiseSuppress
+}
+
+/// 3D color lookup table loaded from a `.cube` file.
+pub struct CubeLut {
+    pub size: u32
+    pub data: Vec<f32>
+}
+
+/// One filter attached to a source. Settings mirror OBS filter keys; runtime
+/// state (delay queue, envelopes, filter states, preloaded assets) lives here.
+pub struct Filter {
+    pub id: u64
+    pub name: str
+    pub filter_type: str
+    pub enabled: bool = true
+    pub settings: Data = Data.new()
+    pub kind: FilterKind = .None
+    pub delay_queue: Vec<Frame> = Vec.new()
+    pub env: f32 = 0.0
+    pub hold_ms: f32 = 0.0
+    pub gate_open: bool = false
+    pub eq_low: Vec<f32> = Vec.new()
+    pub eq_high: Vec<f32> = Vec.new()
+    pub mask_image: Option<Frame> = .None
+    pub lut: Option<CubeLut> = .None
+}
+
+pub fn filter_kind_for(filter_type: str) -> FilterKind {
+    match filter_type {
+        "crop_filter" => .Crop,
+        "color_filter" | "color_filter_v2" => .ColorCorrection,
+        "chroma_key_filter" | "chroma_key_filter_v2" => .ChromaKey,
+        "color_key_filter" | "color_key_filter_v2" => .ColorKey,
+        "luma_key_filter" | "luma_key_filter_v2" => .LumaKey,
+        "scale_filter" => .Scale,
+        "scroll_filter" => .Scroll,
+        "sharpness_filter" | "sharpness_filter_v2" => .Sharpen,
+        "mask_filter" | "mask_filter_v2" => .Mask,
+        "clut_filter" => .Lut,
+        "async_delay_filter" | "gpu_delay" | "gpu_delay_filter" => .AsyncDelay,
+        "gain_filter" => .Gain,
+        "noise_gate_filter" => .NoiseGate,
+        "compressor_filter" => .Compressor,
+        "limiter_filter" => .Limiter,
+        "expander_filter" | "upward_compressor_filter" => .Expander,
+        "basic_eq_filter" => .Eq,
+        "invert_polarity_filter" => .InvertPolarity,
+        "noise_suppress_filter" | "noise_suppress_filter_v2" => .NoiseSuppress,
+        _ => .None,
+    }
+}
+
+pub fn filter_is_audio_kind(kind: FilterKind) -> bool {
+    match kind {
+        .Gain | .NoiseGate | .Compressor | .Limiter | .Expander | .Eq | .InvertPolarity | .NoiseSuppress => true,
+        _ => false,
+    }
+}
+
+pub fn filter_display_name(filter_type: str) -> str {
+    match filter_type {
+        "crop_filter" => "Crop/Pad",
+        "color_filter" | "color_filter_v2" => "Color Correction",
+        "chroma_key_filter" | "chroma_key_filter_v2" => "Chroma Key",
+        "color_key_filter" | "color_key_filter_v2" => "Color Key",
+        "luma_key_filter" | "luma_key_filter_v2" => "Luma Key",
+        "scale_filter" => "Scale/Aspect Ratio",
+        "scroll_filter" => "Scroll",
+        "sharpness_filter" | "sharpness_filter_v2" => "Sharpness",
+        "mask_filter" | "mask_filter_v2" => "Mask",
+        "clut_filter" => "Color Grade (LUT)",
+        "async_delay_filter" | "gpu_delay" | "gpu_delay_filter" => "Video Delay (Async)",
+        "gain_filter" => "Gain",
+        "noise_gate_filter" => "Noise Gate",
+        "compressor_filter" => "Compressor",
+        "limiter_filter" => "Limiter",
+        "expander_filter" => "Expander",
+        "upward_compressor_filter" => "Upward Compressor",
+        "basic_eq_filter" => "3-Band Equalizer",
+        "invert_polarity_filter" => "Invert Polarity",
+        "noise_suppress_filter" | "noise_suppress_filter_v2" => "Noise Suppression",
+        _ => "Filter",
+    }
+}
+
+/// Default settings for a built-in filter (matches obs-filters defaults).
+pub fn filter_defaults(filter_type: str) -> Data {
+    let d = Data.new()
+    match filter_type {
+        "crop_filter" => {
+            d.set_bool("relative", true)
+            d.set_int("left", 0)
+            d.set_int("top", 0)
+            d.set_int("right", 0)
+            d.set_int("bottom", 0)
+            d.set_int("cx", 0)
+            d.set_int("cy", 0)
+        },
+        "color_filter" => {
+            d.set_double("gamma", 0.0)
+            d.set_double("contrast", 0.0)
+            d.set_double("brightness", 0.0)
+            d.set_double("saturation", 0.0)
+            d.set_double("hue_shift", 0.0)
+            d.set_int("opacity", 100)
+            d.set_int("color", 0x00FFFFFF)
+        },
+        "color_filter_v2" => {
+            d.set_double("gamma", 0.0)
+            d.set_double("contrast", 0.0)
+            d.set_double("brightness", 0.0)
+            d.set_double("saturation", 0.0)
+            d.set_double("hue_shift", 0.0)
+            d.set_double("opacity", 1.0)
+            d.set_int("color_multiply", 0x00FFFFFF)
+            d.set_int("color_add", 0x00000000)
+        },
+        "chroma_key_filter" => {
+            d.set_int("opacity", 100)
+            d.set_double("contrast", 0.0)
+            d.set_double("brightness", 0.0)
+            d.set_double("gamma", 0.0)
+            d.set_int("key_color", 0x00FF00)
+            d.set_string("key_color_type", "green")
+            d.set_int("similarity", 400)
+            d.set_int("smoothness", 80)
+            d.set_int("spill", 100)
+        },
+        "chroma_key_filter_v2" => {
+            d.set_double("opacity", 1.0)
+            d.set_double("contrast", 0.0)
+            d.set_double("brightness", 0.0)
+            d.set_double("gamma", 0.0)
+            d.set_int("key_color", 0x00FF00)
+            d.set_string("key_color_type", "green")
+            d.set_int("similarity", 400)
+            d.set_int("smoothness", 80)
+            d.set_int("spill", 100)
+        },
+        "color_key_filter" => {
+            d.set_int("opacity", 100)
+            d.set_double("contrast", 0.0)
+            d.set_double("brightness", 0.0)
+            d.set_double("gamma", 0.0)
+            d.set_int("key_color", 0x00FF00)
+            d.set_string("key_color_type", "green")
+            d.set_int("similarity", 80)
+            d.set_int("smoothness", 50)
+        },
+        "color_key_filter_v2" => {
+            d.set_double("opacity", 1.0)
+            d.set_double("contrast", 0.0)
+            d.set_double("brightness", 0.0)
+            d.set_double("gamma", 0.0)
+            d.set_int("key_color", 0x00FF00)
+            d.set_string("key_color_type", "green")
+            d.set_int("similarity", 80)
+            d.set_int("smoothness", 50)
+        },
+        "luma_key_filter" | "luma_key_filter_v2" => {
+            d.set_double("luma_max", 1.0)
+            d.set_double("luma_min", 0.0)
+            d.set_double("luma_max_smooth", 0.0)
+            d.set_double("luma_min_smooth", 0.0)
+        },
+        "scale_filter" => {
+            d.set_string("resolution", "None")
+            d.set_string("sampling", "bicubic")
+            d.set_bool("undistort", false)
+        },
+        "scroll_filter" => {
+            d.set_double("speed_x", 0.0)
+            d.set_double("speed_y", 0.0)
+            d.set_bool("loop", true)
+            d.set_bool("limit_size", false)
+            d.set_int("cx", 100)
+            d.set_int("cy", 100)
+        },
+        "sharpness_filter" | "sharpness_filter_v2" => d.set_double("sharpness", 0.08),
+        "mask_filter" => {
+            d.set_string("type", "mask_color_filter.effect")
+            d.set_int("color", 0xFFFFFF)
+            d.set_int("opacity", 100)
+            d.set_string("image_path", "")
+        },
+        "mask_filter_v2" => {
+            d.set_string("type", "mask_color_filter.effect")
+            d.set_int("color", 0xFFFFFF)
+            d.set_double("opacity", 1.0)
+            d.set_string("image_path", "")
+        },
+        "clut_filter" => {
+            d.set_string("image_path", "")
+            d.set_double("clut_amount", 1.0)
+            d.set_bool("passthrough_alpha", false)
+        },
+        "async_delay_filter" | "gpu_delay" | "gpu_delay_filter" => d.set_int("delay_ms", 0),
+        "gain_filter" => d.set_double("db", 0.0),
+        "noise_gate_filter" => {
+            d.set_double("open_threshold", -26.0)
+            d.set_double("close_threshold", -32.0)
+            d.set_int("attack_time", 25)
+            d.set_int("hold_time", 200)
+            d.set_int("release_time", 150)
+        },
+        "compressor_filter" => {
+            d.set_double("ratio", 10.0)
+            d.set_double("threshold", -18.0)
+            d.set_int("attack_time", 6)
+            d.set_int("release_time", 60)
+            d.set_double("output_gain", 0.0)
+            d.set_string("sidechain_source", "none")
+        },
+        "limiter_filter" => {
+            d.set_double("threshold", -6.0)
+            d.set_int("release_time", 60)
+        },
+        "expander_filter" | "upward_compressor_filter" => {
+            d.set_string("presets", "expander")
+            d.set_double("ratio", 2.0)
+            d.set_double("threshold", -40.0)
+            d.set_int("attack_time", 10)
+            d.set_int("release_time", 50)
+            d.set_double("output_gain", 0.0)
+            d.set_string("detector", "RMS")
+            d.set_int("knee_width", 10)
+        },
+        "basic_eq_filter" => {
+            d.set_double("low", 0.0)
+            d.set_double("mid", 0.0)
+            d.set_double("high", 0.0)
+        },
+        "invert_polarity_filter" => {},
+        "noise_suppress_filter" | "noise_suppress_filter_v2" => {
+            d.set_int("suppress_level", -30)
+            d.set_string("method", "rnnoise")
+        },
+        _ => {},
+    }
+    d
+}
+
+/// Create a filter instance with defaults merged under `settings`.
+pub fn make_filter(id: u64, name: str, filter_type: str, settings: Data) -> Filter {
+    let merged = filter_defaults(filter_type).with(settings)
+    let kind = filter_kind_for(filter_type)
+    Filter { id, name: name.clone(), filter_type: filter_type.clone(), enabled: true, settings: merged, kind }
+}
+
+/// Load external assets (mask images, `.cube` LUTs) referenced by filter settings.
+pub fn prepare_filter(mut f: Filter) needs { std.sys.Fs } {
+    match f.kind {
+        .Mask => {
+            let t = f.settings.get_string("type")
+            if t == "mask_image_filter.effect" {
+                let path = f.settings.get_string("image_path")
+                if path.len() > 0 { f.mask_image = load_image_frame(path) }
+            }
+        },
+        .Lut => {
+            let path = f.settings.get_string("image_path")
+            if path.len() > 0 {
+                let bytes = read_file_bytes(path)
+                if bytes is .Some(b) {
+                    let text = std.text.from_utf8(b) ?? ""
+                    f.lut = parse_cube(text)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn Filter.set_enabled(mut f: Filter, enabled: bool) { f.enabled = enabled }
+
+pub fn Filter.set_settings(mut f: Filter, settings: Data) {
+    f.settings = filter_defaults(f.filter_type).with(settings)
+}
+
+// ---------------------------------------------------------------------------
+// Video filters
+// ---------------------------------------------------------------------------
+
+priv fn smoothstep_f32(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 { return if x >= e0 { 1.0 } else { 0.0 } }
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn clamp_f32(x: f32) -> f32 { x.clamp(0.0, 1.0) }
+
+priv fn u8_of_f32(x: f32) -> u8 { (x * 255.0).clamp(0.0, 255.0).round().to_u8() }
+
+/// Apply every enabled filter in order to a video frame.
+pub fn apply_video_filters(
+    frame: Frame,
+    mut filters: Vec<Filter>,
+    tick: u64,
+    interval_ms: f32,
+) -> Frame {
+    let out = frame.clone()
+    for f in mut filters {
+        if f.enabled && !filter_is_audio_kind(f.kind) {
+            out = apply_video_filter(out, mut f, tick, interval_ms)
+        }
+    }
+    out
+}
+
+pub fn apply_video_filter(frame: Frame, mut f: Filter, tick: u64, interval_ms: f32) -> Frame {
+    let out = frame.clone()
+    match f.kind {
+        .None => {},
+        .Crop => { out = apply_crop(out, f) },
+        .ColorCorrection => apply_color_correction(mut out, f),
+        .ChromaKey => apply_chroma_key(mut out, f),
+        .ColorKey => apply_color_key(mut out, f),
+        .LumaKey => apply_luma_key(mut out, f),
+        .Scale => { out = apply_scale_filter(out, f) },
+        .Scroll => { out = apply_scroll(out, f, tick, interval_ms) },
+        .Sharpen => { out = apply_sharpen(out, f) },
+        .Mask => apply_mask(mut out, f),
+        .Lut => apply_lut_filter(mut out, f),
+        .AsyncDelay => { out = apply_async_delay(out, mut f, interval_ms) },
+        _ => {},
+    }
+    out
+}
+
+priv fn apply_crop(frame: Frame, f: Filter) -> Frame {
+    let w = frame.width.to_i32()
+    let h = frame.height.to_i32()
+    let relative = f.settings.get_bool_or("relative", true)
+    let l = f.settings.get_int("left").to_i32()
+    let t = f.settings.get_int("top").to_i32()
+    let new_w = 0
+    let new_h = 0
+    if relative {
+        let r = f.settings.get_int("right").to_i32()
+        let b = f.settings.get_int("bottom").to_i32()
+        new_w = w - l - r
+        new_h = h - t - b
+    } else {
+        new_w = f.settings.get_int("cx").to_i32()
+        new_h = f.settings.get_int("cy").to_i32()
+    }
+    if new_w < 1 { new_w = 1 }
+    if new_h < 1 { new_h = 1 }
+    let out = Frame.new(new_w.to_u32(), new_h.to_u32())
+    out.timestamp = frame.timestamp
+    for y in 0..new_h {
+        for x in 0..new_w {
+            let p = frame.get_pixel(x + l, y + t)
+            out.set_pixel(x, y, p.0, p.1, p.2, p.3)
+        }
+    }
+    out
+}
+
+priv fn apply_color_correction(mut frame: Frame, f: Filter) {
+    if frame.is_empty() { return }
+    let brightness = f.settings.get_double("brightness").to_f32()
+    let contrast = f.settings.get_double("contrast").to_f32()
+    let saturation = f.settings.get_double("saturation").to_f32()
+    let gamma = f.settings.get_double("gamma").to_f32()
+    let hue = f.settings.get_double("hue_shift").to_f32()
+    let opacity: f32 = if f.filter_type.ends_with("_v2") {
+        f.settings.get_double("opacity").to_f32()
+    } else {
+        (f.settings.get_double("opacity") / 100.0).to_f32()
+    }
+    let cmul = f.settings.get_int("color_multiply")
+    let cadd = f.settings.get_int("color_add")
+    let mr: f32 = if f.filter_type.ends_with("_v2") { ((cmul & 0xff).to_f32()) / 255.0 } else { 1.0 }
+    let mg: f32 = if f.filter_type.ends_with("_v2") { (((cmul >> 8) & 0xff).to_f32()) / 255.0 } else { 1.0 }
+    let mb: f32 = if f.filter_type.ends_with("_v2") { (((cmul >> 16) & 0xff).to_f32()) / 255.0 } else { 1.0 }
+    let ar: f32 = if f.filter_type.ends_with("_v2") { ((cadd & 0xff).to_f32()) / 255.0 } else { 0.0 }
+    let ag: f32 = if f.filter_type.ends_with("_v2") { (((cadd >> 8) & 0xff).to_f32()) / 255.0 } else { 0.0 }
+    let ab: f32 = if f.filter_type.ends_with("_v2") { (((cadd >> 16) & 0xff).to_f32()) / 255.0 } else { 0.0 }
+    let contrast_factor = 1.0 + contrast
+    let sat_factor = 1.0 + saturation
+    let gamma_exp: f32 = if gamma > -1.0 { 1.0 / (1.0 + gamma) } else { 1.0 }
+    let has_gamma = gamma.abs() > 0.0001
+    let angle = hue * 0.017453292
+    let cs = angle.cos()
+    let sn = angle.sin()
+    let has_hue = hue.abs() > 0.0001
+    let h00 = 0.213 + cs * 0.787 - sn * 0.213
+    let h01 = 0.715 - cs * 0.715 - sn * 0.715
+    let h02 = 0.072 - cs * 0.072 + sn * 0.928
+    let h10 = 0.213 - cs * 0.213 + sn * 0.143
+    let h11 = 0.715 + cs * 0.285 + sn * 0.140
+    let h12 = 0.072 - cs * 0.072 - sn * 0.283
+    let h20 = 0.213 - cs * 0.213 - sn * 0.787
+    let h21 = 0.715 - cs * 0.715 + sn * 0.715
+    let h22 = 0.072 + cs * 0.928 + sn * 0.072
+    let n = frame.width.to_u64() * frame.height.to_u64()
+    for i in 0..n {
+        let idx = i * 4
+        let r0 = (frame.data[idx].to_f32() / 255.0) * mr
+        let g0 = (frame.data[idx + 1].to_f32() / 255.0) * mg
+        let b0 = (frame.data[idx + 2].to_f32() / 255.0) * mb
+        let r1 = (r0 + brightness - 0.5) * contrast_factor + 0.5
+        let g1 = (g0 + brightness - 0.5) * contrast_factor + 0.5
+        let b1 = (b0 + brightness - 0.5) * contrast_factor + 0.5
+        let luma = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1
+        let r2 = luma + (r1 - luma) * sat_factor
+        let g2 = luma + (g1 - luma) * sat_factor
+        let b2 = luma + (b1 - luma) * sat_factor
+        let r3 = if has_gamma { clamp_f32(r2).pow(gamma_exp) } else { r2 }
+        let g3 = if has_gamma { clamp_f32(g2).pow(gamma_exp) } else { g2 }
+        let b3 = if has_gamma { clamp_f32(b2).pow(gamma_exp) } else { b2 }
+        let r4 = if has_hue { h00 * r3 + h01 * g3 + h02 * b3 } else { r3 }
+        let g4 = if has_hue { h10 * r3 + h11 * g3 + h12 * b3 } else { g3 }
+        let b4 = if has_hue { h20 * r3 + h21 * g3 + h22 * b3 } else { b3 }
+        frame.data[idx] = u8_of_f32(r4 + ar)
+        frame.data[idx + 1] = u8_of_f32(g4 + ag)
+        frame.data[idx + 2] = u8_of_f32(b4 + ab)
+        frame.data[idx + 3] = (frame.data[idx + 3].to_f32() * opacity).clamp(0.0, 255.0).round().to_u8()
+    }
+}
+
+priv fn key_color_of(settings: Data) -> (f32, f32, f32) {
+    let kind = settings.get_string("key_color_type")
+    if kind == "green" { return (0.0, 1.0, 0.0) }
+    if kind == "blue" { return (0.0, 0.0, 1.0) }
+    if kind == "magenta" { return (1.0, 0.0, 1.0) }
+    let c = settings.get_int("key_color").to_u32()
+    ((c & 0xff).to_f32() / 255.0, ((c >> 8) & 0xff).to_f32() / 255.0, ((c >> 16) & 0xff).to_f32() / 255.0)
+}
+
+priv fn apply_chroma_key(mut frame: Frame, f: Filter) {
+    if frame.is_empty() { return }
+    let (kr, kg, kb) = key_color_of(f.settings)
+    let ky = 0.2126 * kr + 0.7152 * kg + 0.0722 * kb
+    let kcb = (kb - ky) / (2.0 * (1.0 - 0.0722))
+    let kcr = (kr - ky) / (2.0 * (1.0 - 0.2126))
+    let similarity = f.settings.get_int("similarity").to_f32() / 1000.0
+    let smoothness = f.settings.get_int("smoothness").to_f32() / 1000.0
+    let spill = (f.settings.get_int("spill").to_f32() / 1000.0).clamp(0.0, 1.0)
+    let opacity: f32 = if f.filter_type.ends_with("_v2") {
+        f.settings.get_double("opacity").to_f32()
+    } else {
+        (f.settings.get_double("opacity") / 100.0).to_f32()
+    }
+    let inner = similarity * 0.5
+    let outer = inner + smoothness * 0.5
+    let is_green = kg > 0.5 && kr < 0.3 && kb < 0.3
+    let n = frame.width.to_u64() * frame.height.to_u64()
+    for i in 0..n {
+        let idx = i * 4
+        let r = frame.data[idx].to_f32() / 255.0
+        let g = frame.data[idx + 1].to_f32() / 255.0
+        let b = frame.data[idx + 2].to_f32() / 255.0
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let cb = (b - y) / (2.0 * (1.0 - 0.0722))
+        let cr = (r - y) / (2.0 * (1.0 - 0.2126))
+        let dcb = cb - kcb
+        let dcr = cr - kcr
+        let dist = (dcb * dcb + dcr * dcr).sqrt() * 0.5
+        let mask = smoothstep_f32(inner, outer, dist)
+        let a = (frame.data[idx + 3].to_f32() / 255.0) * mask * opacity
+        frame.data[idx + 3] = (a * 255.0).clamp(0.0, 255.0).round().to_u8()
+        if spill > 0.0 && is_green {
+            let lim = if r > b { r } else { b }
+            if g > lim {
+                let ng = lim + (g - lim) * (1.0 - spill)
+                frame.data[idx + 1] = u8_of_f32(ng)
+            }
+        }
+    }
+}
+
+priv fn apply_color_key(mut frame: Frame, f: Filter) {
+    if frame.is_empty() { return }
+    let (kr, kg, kb) = key_color_of(f.settings)
+    let similarity = f.settings.get_int("similarity").to_f32() / 1000.0
+    let smoothness = f.settings.get_int("smoothness").to_f32() / 1000.0
+    let opacity: f32 = if f.filter_type.ends_with("_v2") {
+        f.settings.get_double("opacity").to_f32()
+    } else {
+        (f.settings.get_double("opacity") / 100.0).to_f32()
+    }
+    let inner = similarity * 0.5
+    let outer = inner + smoothness * 0.5
+    let norm = 1.0 / 1.7320508
+    let n = frame.width.to_u64() * frame.height.to_u64()
+    for i in 0..n {
+        let idx = i * 4
+        let dr = frame.data[idx].to_f32() / 255.0 - kr
+        let dg = frame.data[idx + 1].to_f32() / 255.0 - kg
+        let db = frame.data[idx + 2].to_f32() / 255.0 - kb
+        let dist = (dr * dr + dg * dg + db * db).sqrt() * norm
+        let mask = smoothstep_f32(inner, outer, dist)
+        let a = (frame.data[idx + 3].to_f32() / 255.0) * mask * opacity
+        frame.data[idx + 3] = (a * 255.0).clamp(0.0, 255.0).round().to_u8()
+    }
+}
+
+priv fn apply_luma_key(mut frame: Frame, f: Filter) {
+    if frame.is_empty() { return }
+    let luma_max = f.settings.get_double("luma_max").to_f32()
+    let luma_min = f.settings.get_double("luma_min").to_f32()
+    let max_smooth = f.settings.get_double("luma_max_smooth").to_f32()
+    let min_smooth = f.settings.get_double("luma_min_smooth").to_f32()
+    let n = frame.width.to_u64() * frame.height.to_u64()
+    for i in 0..n {
+        let idx = i * 4
+        let r = frame.data[idx].to_f32() / 255.0
+        let g = frame.data[idx + 1].to_f32() / 255.0
+        let b = frame.data[idx + 2].to_f32() / 255.0
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let lo = if min_smooth <= 0.0 {
+            if luma >= luma_min { 1.0 } else { 0.0 }
+        } else {
+            smoothstep_f32(luma_min, luma_min + min_smooth, luma)
+        }
+        let hi = if max_smooth <= 0.0 {
+            if luma <= luma_max { 1.0 } else { 0.0 }
+        } else {
+            1.0 - smoothstep_f32(luma_max - max_smooth, luma_max, luma)
+        }
+        let a = (frame.data[idx + 3].to_f32() / 255.0) * lo * hi
+        frame.data[idx + 3] = (a * 255.0).clamp(0.0, 255.0).round().to_u8()
+    }
+}
+
+priv fn parse_resolution(text: str) -> Option<(u32, u32)> {
+    let t = text.trim()
+    if t.len() == 0 || t == "None" || t == "none" || t == "source" { return .None }
+    for i in 0..t.len() {
+        if t.byte(i) == 'x' || t.byte(i) == 'X' {
+            let ws = t[0..i]
+            let hs = t[(i + 1)..t.len()]
+            let w = std.num.parse_u32(ws) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            let h = std.num.parse_u32(hs) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+            if w == 0 || h == 0 { return .None }
+            return .Some((w, h))
+        }
+    }
+    .None
+}
+
+priv fn apply_scale_filter(frame: Frame, f: Filter) -> Frame {
+    let res = f.settings.get_string("resolution")
+    match parse_resolution(res) {
+        .None => frame.clone(),
+        .Some(d) => {
+            let sampling = f.settings.get_string("sampling")
+            let st = scale_type_from_name(sampling)
+            frame.scale(d.0, d.1, st)
+        },
+    }
+}
+
+priv fn apply_scroll(frame: Frame, f: Filter, tick: u64, interval_ms: f32) -> Frame {
+    if frame.is_empty() { return frame.clone() }
+    let sx = f.settings.get_double("speed_x").to_f32()
+    let sy = f.settings.get_double("speed_y").to_f32()
+    if sx == 0.0 && sy == 0.0 { return frame.clone() }
+    let seconds = (tick.to_f32() * interval_ms) / 1000.0
+    let w = frame.width.to_i32()
+    let h = frame.height.to_i32()
+    let loop_play = f.settings.get_bool("loop")
+    let shift_x = (sx * seconds).round().to_i32()
+    let shift_y = (sy * seconds).round().to_i32()
+    let out = Frame.new(frame.width, frame.height)
+    out.timestamp = frame.timestamp
+    for y in 0..h {
+        for x in 0..w {
+            let src_x = x - shift_x
+            let src_y = y - shift_y
+            if loop_play {
+                src_x = ((src_x % w) + w) % w
+                src_y = ((src_y % h) + h) % h
+            } else if src_x < 0 || src_y < 0 || src_x >= w || src_y >= h {
+                continue
+            }
+            let p = frame.get_pixel(src_x, src_y)
+            out.set_pixel(x, y, p.0, p.1, p.2, p.3)
+        }
+    }
+    out
+}
+
+priv fn apply_sharpen(frame: Frame, f: Filter) -> Frame {
+    if frame.is_empty() { return frame.clone() }
+    let sharp = f.settings.get_double("sharpness").to_f32()
+    if sharp == 0.0 { return frame.clone() }
+    let w = frame.width.to_i32()
+    let h = frame.height.to_i32()
+    let out = frame.duplicate()
+    for y in 0..h {
+        for x in 0..w {
+            let c = frame.get_pixel(x, y)
+            let l = frame.get_pixel(x - 1, y)
+            let r = frame.get_pixel(x + 1, y)
+            let u = frame.get_pixel(x, y - 1)
+            let d = frame.get_pixel(x, y + 1)
+            let rr = c.0.to_f32() + sharp * (4.0 * c.0.to_f32() - l.0.to_f32() - r.0.to_f32() - u.0.to_f32() - d.0.to_f32())
+            let gg = c.1.to_f32() + sharp * (4.0 * c.1.to_f32() - l.1.to_f32() - r.1.to_f32() - u.1.to_f32() - d.1.to_f32())
+            let bb = c.2.to_f32() + sharp * (4.0 * c.2.to_f32() - l.2.to_f32() - r.2.to_f32() - u.2.to_f32() - d.2.to_f32())
+            out.set_pixel(x, y, rr.clamp(0.0, 255.0).round().to_u8(), gg.clamp(0.0, 255.0).round().to_u8(), bb.clamp(0.0, 255.0).round().to_u8(), c.3)
+        }
+    }
+    out
+}
+
+priv fn apply_mask(mut frame: Frame, f: Filter) {
+    if frame.is_empty() { return }
+    let mask_type = f.settings.get_string("type")
+    let opacity: f32 = if f.filter_type.ends_with("_v2") {
+        f.settings.get_double("opacity").to_f32()
+    } else {
+        (f.settings.get_double("opacity") / 100.0).to_f32()
+    }
+    let wu = frame.width.to_u64()
+    let hu = frame.height.to_u64()
+    let n = wu * hu
+    if mask_type == "mask_color_filter.effect" {
+        let c = f.settings.get_int("color").to_u32()
+        let cr = (c & 0xff).to_f32() / 255.0
+        let cg = ((c >> 8) & 0xff).to_f32() / 255.0
+        let cb = ((c >> 16) & 0xff).to_f32() / 255.0
+        for i in 0..n {
+            let idx = i * 4
+            let dr = frame.data[idx].to_f32() / 255.0 - cr
+            let dg = frame.data[idx + 1].to_f32() / 255.0 - cg
+            let db = frame.data[idx + 2].to_f32() / 255.0 - cb
+            if dr * dr + dg * dg + db * db < 0.0004 {
+                let a = frame.data[idx + 3].to_f32() * (1.0 - opacity)
+                frame.data[idx + 3] = a.clamp(0.0, 255.0).round().to_u8()
+            }
+        }
+    } else if mask_type == "mask_image_filter.effect" {
+        match f.mask_image {
+            .Some(m) => {
+                let mask = if m.width == frame.width && m.height == frame.height { m } else { m.scale(frame.width, frame.height, .Bilinear) }
+                for i in 0..n {
+                    let idx = i * 4
+                    let ma = mask.data[idx + 3].to_f32() / 255.0
+                    let a = frame.data[idx + 3].to_f32() * ma
+                    frame.data[idx + 3] = a.clamp(0.0, 255.0).round().to_u8()
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+/// Parse a `.cube` LUT file (LUT_3D_SIZE + red-fastest RGB float triples).
+pub fn parse_cube(text: str) -> Option<CubeLut> {
+    let size: u32 = 0
+    let data = Vec.new()
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        if t.starts_with("LUT_3D_SIZE") {
+            let parts = t.split(" ")
+            if parts.len() >= 2 {
+                let s = std.num.parse_u32(parts[1].trim()) ?? 0
+                size = s
+            }
+            continue
+        }
+        if t.starts_with("TITLE") || t.starts_with("DOMAIN_") || t.starts_with("LUT_3D_INPUT_RANGE") || t.starts_with("LUT_1D_SIZE") { continue }
+        let parts = t.split(" ")
+        if parts.len() >= 3 {
+            let r = std.num.parse_f64(parts[0]) ?? -1.0
+            let g = std.num.parse_f64(parts[1]) ?? -1.0
+            let b = std.num.parse_f64(parts[2]) ?? -1.0
+            if r >= 0.0 && g >= 0.0 && b >= 0.0 {
+                data.push(r.to_f32())
+                data.push(g.to_f32())
+                data.push(b.to_f32())
+            }
+        }
+    }
+    if size < 2 { return .None }
+    let s = size.to_u64()
+    if data.len() != s * s * s * 3 { return .None }
+    .Some(CubeLut { size, data })
+}
+
+/// Trilinear sample of a cube LUT.
+pub fn lut_sample(lut: CubeLut, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let s = lut.size
+    let su = s.to_u64()
+    let smax = (s - 1).to_f32()
+    let fr = r.clamp(0.0, 1.0) * smax
+    let fg = g.clamp(0.0, 1.0) * smax
+    let fb = b.clamp(0.0, 1.0) * smax
+    let r0 = fr.floor().to_u64()
+    let g0 = fg.floor().to_u64()
+    let b0 = fb.floor().to_u64()
+    let r1 = if r0 + 1 >= su { su - 1 } else { r0 + 1 }
+    let g1 = if g0 + 1 >= su { su - 1 } else { g0 + 1 }
+    let b1 = if b0 + 1 >= su { su - 1 } else { b0 + 1 }
+    let tr = fr - r0.to_f32()
+    let tg = fg - g0.to_f32()
+    let tb = fb - b0.to_f32()
+    let out_r: f32 = 0.0
+    let out_g: f32 = 0.0
+    let out_b: f32 = 0.0
+    for bi in 0..2u64 {
+        let bv = if bi == 0 { b0 } else { b1 }
+        let wb = if bi == 0 { 1.0 - tb } else { tb }
+        for gi in 0..2u64 {
+            let gv = if gi == 0 { g0 } else { g1 }
+            let wg = if gi == 0 { 1.0 - tg } else { tg }
+            for ri in 0..2u64 {
+                let rv = if ri == 0 { r0 } else { r1 }
+                let wr = if ri == 0 { 1.0 - tr } else { tr }
+                let wgt = wr * wg * wb
+                let at = ((bv * su + gv) * su + rv) * 3
+                out_r += lut.data[at] * wgt
+                out_g += lut.data[at + 1] * wgt
+                out_b += lut.data[at + 2] * wgt
+            }
+        }
+    }
+    (out_r, out_g, out_b)
+}
+
+priv fn apply_lut_filter(mut frame: Frame, f: Filter) {
+    if frame.is_empty() { return }
+    match f.lut {
+        .None => {},
+        .Some(lut) => {
+            let amount = f.settings.get_double("clut_amount").to_f32().clamp(0.0, 1.0)
+            let n = frame.width.to_u64() * frame.height.to_u64()
+            for i in 0..n {
+                let idx = i * 4
+                let r = frame.data[idx].to_f32() / 255.0
+                let g = frame.data[idx + 1].to_f32() / 255.0
+                let b = frame.data[idx + 2].to_f32() / 255.0
+                let (lr, lg, lb) = lut_sample(lut, r, g, b)
+                frame.data[idx] = u8_of_f32(r + (lr - r) * amount)
+                frame.data[idx + 1] = u8_of_f32(g + (lg - g) * amount)
+                frame.data[idx + 2] = u8_of_f32(b + (lb - b) * amount)
+            }
+        },
+    }
+}
+
+priv fn apply_async_delay(frame: Frame, mut f: Filter, interval_ms: f32) -> Frame {
+    let delay_ms = f.settings.get_int("delay_ms").to_f32()
+    if delay_ms <= 0.0 || interval_ms <= 0.0 { return frame.clone() }
+    let delay_frames = (delay_ms / interval_ms).round().to_u64()
+    if delay_frames == 0 { return frame.clone() }
+    f.delay_queue.push(frame.clone())
+    if f.delay_queue.len() > delay_frames {
+        let old = f.delay_queue.remove(0) ?? frame.clone()
+        return old
+    }
+    Frame.new(frame.width, frame.height)
+}
+
+// ---------------------------------------------------------------------------
+// Audio filters
+// ---------------------------------------------------------------------------
+
+/// Apply every enabled audio filter in order.
+pub fn apply_audio_filters(audio: AudioBuffer, mut filters: Vec<Filter>) -> AudioBuffer {
+    let out = audio.clone()
+    for f in mut filters {
+        if f.enabled && filter_is_audio_kind(f.kind) {
+            apply_audio_filter(mut out, mut f)
+        }
+    }
+    out
+}
+
+pub fn apply_audio_filter(mut audio: AudioBuffer, mut f: Filter) {
+    match f.kind {
+        .Gain => {
+            let db = f.settings.get_double("db").to_f32()
+            audio.apply_gain(db_to_mul(db))
+        },
+        .InvertPolarity => {
+            for c in 0..audio.data.len() {
+                for i in 0..audio.frames.to_u64() { audio.data[c][i] = -audio.data[c][i] }
+            }
+        },
+        .NoiseGate => apply_noise_gate(mut audio, mut f),
+        .Compressor => apply_compressor(mut audio, mut f),
+        .Limiter => apply_limiter(mut audio, mut f),
+        .Expander => apply_expander(mut audio, mut f),
+        .Eq => apply_eq(mut audio, mut f),
+        .NoiseSuppress => apply_noise_suppress(mut audio, mut f),
+        _ => {},
+    }
+}
+
+priv fn frame_peak(audio: AudioBuffer, i: u64) -> f32 {
+    let p: f32 = 0.0
+    for c in 0..audio.data.len() {
+        let v = audio.data[c][i].abs()
+        if v > p { p = v }
+    }
+    p
+}
+
+priv fn apply_noise_gate(mut audio: AudioBuffer, mut f: Filter) {
+    let open_th = f.settings.get_double("open_threshold").to_f32()
+    let close_th = f.settings.get_double("close_threshold").to_f32()
+    let attack_ms = f.settings.get_int("attack_time").to_f32().max(0.1)
+    let hold_ms = f.settings.get_int("hold_time").to_f32()
+    let release_ms = f.settings.get_int("release_time").to_f32().max(0.1)
+    let sr = if audio.sample_rate == 0 { 48000.0 } else { audio.sample_rate.to_f32() }
+    let dt = 1000.0 / sr
+    let n = audio.frames.to_u64()
+    let ch = audio.data.len()
+    for i in 0..n {
+        let peak = frame_peak(audio, i)
+        let db = mul_to_db(peak)
+        if db > open_th {
+            f.gate_open = true
+            f.hold_ms = hold_ms
+        } else if db < close_th && f.gate_open {
+            if f.hold_ms > 0.0 { f.hold_ms -= dt } else { f.gate_open = false }
+        }
+        let target: f32 = if f.gate_open { 1.0 } else { 0.0 }
+        let tau = if target > f.env { attack_ms } else { release_ms }
+        let coeff = 1.0 - (-dt / tau).exp()
+        f.env += (target - f.env) * coeff
+        for c in 0..ch { audio.data[c][i] *= f.env }
+    }
+}
+
+priv fn apply_compressor(mut audio: AudioBuffer, mut f: Filter) {
+    let ratio = f.settings.get_double("ratio").to_f32().max(1.0)
+    let threshold = f.settings.get_double("threshold").to_f32()
+    let attack_ms = f.settings.get_int("attack_time").to_f32().max(0.1)
+    let release_ms = f.settings.get_int("release_time").to_f32().max(0.1)
+    let out_gain = f.settings.get_double("output_gain").to_f32()
+    let sr = if audio.sample_rate == 0 { 48000.0 } else { audio.sample_rate.to_f32() }
+    let dt = 1000.0 / sr
+    let n = audio.frames.to_u64()
+    let ch = audio.data.len()
+    for i in 0..n {
+        let peak = frame_peak(audio, i)
+        let tau = if peak > f.env { attack_ms } else { release_ms }
+        let coeff = 1.0 - (-dt / tau).exp()
+        f.env += (peak - f.env) * coeff
+        let env_db = mul_to_db(f.env)
+        let gain_db = if env_db > threshold {
+            threshold + (env_db - threshold) / ratio - env_db + out_gain
+        } else {
+            out_gain
+        }
+        let g = db_to_mul(gain_db)
+        for c in 0..ch { audio.data[c][i] *= g }
+    }
+}
+
+priv fn apply_limiter(mut audio: AudioBuffer, mut f: Filter) {
+    let threshold = f.settings.get_double("threshold").to_f32()
+    let limit = db_to_mul(threshold)
+    let release_ms = f.settings.get_int("release_time").to_f32().max(0.1)
+    let sr = if audio.sample_rate == 0 { 48000.0 } else { audio.sample_rate.to_f32() }
+    let dt = 1000.0 / sr
+    let n = audio.frames.to_u64()
+    let ch = audio.data.len()
+    if f.env <= 0.0 { f.env = 1.0 }
+    for i in 0..n {
+        let peak = frame_peak(audio, i)
+        let needed = if peak > limit && peak > 0.0 { limit / peak } else { 1.0 }
+        if needed < f.env {
+            f.env = needed
+        } else {
+            let coeff = 1.0 - (-dt / release_ms).exp()
+            f.env += (1.0 - f.env) * coeff
+        }
+        for c in 0..ch { audio.data[c][i] *= f.env }
+    }
+}
+
+priv fn apply_expander(mut audio: AudioBuffer, mut f: Filter) {
+    let ratio = f.settings.get_double("ratio").to_f32().max(1.0)
+    let threshold = f.settings.get_double("threshold").to_f32()
+    let attack_ms = f.settings.get_int("attack_time").to_f32().max(0.1)
+    let release_ms = f.settings.get_int("release_time").to_f32().max(0.1)
+    let out_gain = f.settings.get_double("output_gain").to_f32()
+    let sr = if audio.sample_rate == 0 { 48000.0 } else { audio.sample_rate.to_f32() }
+    let dt = 1000.0 / sr
+    let n = audio.frames.to_u64()
+    let ch = audio.data.len()
+    if f.env <= 0.0 { f.env = 1.0 }
+    for i in 0..n {
+        let peak = frame_peak(audio, i)
+        let env_db = mul_to_db(peak)
+        let target_db = if env_db < threshold { (env_db - threshold) * (ratio - 1.0) + out_gain } else { out_gain }
+        let target = db_to_mul(target_db)
+        let tau = if target > f.env { attack_ms } else { release_ms }
+        let coeff = 1.0 - (-dt / tau).exp()
+        f.env += (target - f.env) * coeff
+        for c in 0..ch { audio.data[c][i] *= f.env }
+    }
+}
+
+priv fn apply_eq(mut audio: AudioBuffer, mut f: Filter) {
+    let low_gain = db_to_mul(f.settings.get_double("low").to_f32())
+    let mid_gain = db_to_mul(f.settings.get_double("mid").to_f32())
+    let high_gain = db_to_mul(f.settings.get_double("high").to_f32())
+    let sr = if audio.sample_rate == 0 { 48000.0 } else { audio.sample_rate.to_f32() }
+    let ch = audio.data.len()
+    if f.eq_low.len() != ch {
+        f.eq_low = Vec.filled<f32>(ch, 0.0)
+        f.eq_high = Vec.filled<f32>(ch, 0.0)
+    }
+    let a_low = 1.0 - (-6.2831853 * 100.0 / sr).exp()
+    let a_high = 1.0 - (-6.2831853 * 8000.0 / sr).exp()
+    for c in 0..ch {
+        let low_s = f.eq_low[c]
+        let high_s = f.eq_high[c]
+        for i in 0..audio.frames.to_u64() {
+            let x = audio.data[c][i]
+            low_s += a_low * (x - low_s)
+            high_s += a_high * (x - high_s)
+            let low = low_s
+            let high = x - high_s
+            let mid = x - low - high
+            audio.data[c][i] = low * low_gain + mid * mid_gain + high * high_gain
+        }
+        f.eq_low[c] = low_s
+        f.eq_high[c] = high_s
+    }
+}
+
+priv fn apply_noise_suppress(mut audio: AudioBuffer, mut f: Filter) {
+    let level = f.settings.get_int("suppress_level").to_f32()
+    let sr = if audio.sample_rate == 0 { 48000.0 } else { audio.sample_rate.to_f32() }
+    let dt = 1000.0 / sr
+    let n = audio.frames.to_u64()
+    let ch = audio.data.len()
+    if f.env <= 0.0 { f.env = 1.0 }
+    for i in 0..n {
+        let peak = frame_peak(audio, i)
+        let env_db = mul_to_db(peak)
+        let target: f32 = smoothstep_f32(level - 6.0, level + 6.0, env_db)
+        let tau: f32 = if target > f.env { 5.0 } else { 80.0 }
+        let coeff = 1.0 - (-dt / tau).exp()
+        f.env += (target - f.env) * coeff
+        for c in 0..ch { audio.data[c][i] *= f.env }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Properties and registry metadata
+// ---------------------------------------------------------------------------
+
+/// OBS-style property list for a built-in filter (drives settings dialogs).
+pub fn filter_properties(filter_type: str) -> Properties {
+    let p = Properties.new()
+    match filter_type {
+        "crop_filter" => {
+            p.add_bool("relative", "Relative", true)
+            p.add_int("left", "Left", 0, -8192, 8192)
+            p.add_int("top", "Top", 0, -8192, 8192)
+            p.add_int("right", "Right", 0, -8192, 8192)
+            p.add_int("bottom", "Bottom", 0, -8192, 8192)
+            p.add_int("cx", "Width", 0, 0, 8192)
+            p.add_int("cy", "Height", 0, 0, 8192)
+        },
+        "color_filter" | "color_filter_v2" => {
+            p.add_float_slider("gamma", "Gamma", 0.0, -3.0, 3.0, 0.01)
+            p.add_float_slider("contrast", "Contrast", 0.0, -2.0, 2.0, 0.01)
+            p.add_float_slider("brightness", "Brightness", 0.0, -1.0, 1.0, 0.01)
+            p.add_float_slider("saturation", "Saturation", 0.0, -1.0, 5.0, 0.01)
+            p.add_float_slider("hue_shift", "Hue Shift", 0.0, -180.0, 180.0, 1.0)
+            if filter_type.ends_with("_v2") {
+                p.add_float_slider("opacity", "Opacity", 1.0, 0.0, 1.0, 0.01)
+                p.add_color("color_multiply", "Color Multiply", 0x00FFFFFF)
+                p.add_color("color_add", "Color Add", 0x00000000)
+            } else {
+                p.add_int_slider("opacity", "Opacity", 100, 0, 100, 1)
+            }
+        },
+        "chroma_key_filter" | "chroma_key_filter_v2" | "color_key_filter" | "color_key_filter_v2" => {
+            p.add_color("key_color", "Key Color", 0x00FF00)
+            let _lt = p.add_list("key_color_type", "Key Color Type", .Dropdown, "green")
+            p.add_item("key_color_type", "green", "Green")
+            p.add_item("key_color_type", "blue", "Blue")
+            p.add_item("key_color_type", "magenta", "Magenta")
+            p.add_item("key_color_type", "custom", "Custom")
+            p.add_int_slider("similarity", "Similarity", 400, 1, 1000, 1)
+            p.add_int_slider("smoothness", "Smoothness", 80, 1, 1000, 1)
+            if filter_type.starts_with("chroma") {
+                p.add_int_slider("spill", "Spill Reduction", 100, 1, 1000, 1)
+            }
+            if filter_type.ends_with("_v2") {
+                p.add_float_slider("opacity", "Opacity", 1.0, 0.0, 1.0, 0.01)
+            } else {
+                p.add_int_slider("opacity", "Opacity", 100, 0, 100, 1)
+            }
+        },
+        "luma_key_filter" | "luma_key_filter_v2" => {
+            p.add_float_slider("luma_max", "Luma Max", 1.0, 0.0, 1.0, 0.01)
+            p.add_float_slider("luma_max_smooth", "Luma Max Smooth", 0.0, 0.0, 1.0, 0.01)
+            p.add_float_slider("luma_min", "Luma Min", 0.0, 0.0, 1.0, 0.01)
+            p.add_float_slider("luma_min_smooth", "Luma Min Smooth", 0.0, 0.0, 1.0, 0.01)
+        },
+        "scale_filter" => {
+            p.add_text("resolution", "Resolution", "None", false)
+            let _lt = p.add_list("sampling", "Sampling", .Dropdown, "bicubic")
+            p.add_item("sampling", "point", "Point")
+            p.add_item("sampling", "bilinear", "Bilinear")
+            p.add_item("sampling", "bicubic", "Bicubic")
+            p.add_item("sampling", "lanczos", "Lanczos")
+            p.add_item("sampling", "area", "Area")
+            p.add_bool("undistort", "Undistort", false)
+        },
+        "scroll_filter" => {
+            p.add_float_slider("speed_x", "Horizontal Speed", 0.0, -500.0, 500.0, 1.0)
+            p.add_float_slider("speed_y", "Vertical Speed", 0.0, -500.0, 500.0, 1.0)
+            p.add_bool("loop", "Loop", true)
+        },
+        "sharpness_filter" | "sharpness_filter_v2" => {
+            p.add_float_slider("sharpness", "Sharpness", 0.08, 0.0, 1.0, 0.01)
+        },
+        "mask_filter" | "mask_filter_v2" => {
+            let _lt = p.add_list("type", "Type", .Dropdown, "mask_color_filter.effect")
+            p.add_item("type", "mask_color_filter.effect", "Mask Color")
+            p.add_item("type", "mask_alpha_filter.effect", "Mask Alpha")
+            p.add_item("type", "mask_image_filter.effect", "Mask Image")
+            p.add_color("color", "Color", 0xFFFFFF)
+            p.add_path("image_path", "Image Path", "Images (*.png *.jpg *.bmp *.gif)", "")
+            if filter_type.ends_with("_v2") {
+                p.add_float_slider("opacity", "Opacity", 1.0, 0.0, 1.0, 0.01)
+            } else {
+                p.add_int_slider("opacity", "Opacity", 100, 0, 100, 1)
+            }
+        },
+        "clut_filter" => {
+            p.add_path("image_path", "Image Path", "LUTs (*.cube)", "")
+            p.add_float_slider("clut_amount", "Amount", 1.0, 0.0, 1.0, 0.01)
+            p.add_bool("passthrough_alpha", "Passthrough Alpha", false)
+        },
+        "async_delay_filter" | "gpu_delay" | "gpu_delay_filter" => {
+            p.add_int("delay_ms", "Delay (ms)", 0, 0, 20000)
+        },
+        "gain_filter" => p.add_float_slider("db", "Gain (dB)", 0.0, -30.0, 30.0, 0.1),
+        "invert_polarity_filter" => {},
+        "noise_gate_filter" => {
+            p.add_float_slider("open_threshold", "Open Threshold (dB)", -26.0, -60.0, -10.0, 0.1)
+            p.add_float_slider("close_threshold", "Close Threshold (dB)", -32.0, -60.0, -10.0, 0.1)
+            p.add_int("attack_time", "Attack Time (ms)", 25, 1, 100)
+            p.add_int("hold_time", "Hold Time (ms)", 200, 10, 500)
+            p.add_int("release_time", "Release Time (ms)", 150, 10, 1000)
+        },
+        "compressor_filter" => {
+            p.add_float_slider("ratio", "Ratio", 10.0, 1.0, 20.0, 0.1)
+            p.add_float_slider("threshold", "Threshold (dB)", -18.0, -60.0, -1.0, 0.1)
+            p.add_int("attack_time", "Attack Time (ms)", 6, 1, 100)
+            p.add_int("release_time", "Release Time (ms)", 60, 1, 1000)
+            p.add_float_slider("output_gain", "Output Gain (dB)", 0.0, -32.0, 32.0, 0.1)
+        },
+        "limiter_filter" => {
+            p.add_float_slider("threshold", "Threshold (dB)", -6.0, -60.0, 0.0, 0.1)
+            p.add_int("release_time", "Release Time (ms)", 60, 1, 1000)
+        },
+        "expander_filter" | "upward_compressor_filter" => {
+            p.add_float_slider("ratio", "Ratio", 2.0, 1.0, 20.0, 0.1)
+            p.add_float_slider("threshold", "Threshold (dB)", -40.0, -60.0, -1.0, 0.1)
+            p.add_int("attack_time", "Attack Time (ms)", 10, 1, 100)
+            p.add_int("release_time", "Release Time (ms)", 50, 1, 1000)
+            p.add_float_slider("output_gain", "Output Gain (dB)", 0.0, -32.0, 32.0, 0.1)
+        },
+        "basic_eq_filter" => {
+            p.add_float_slider("low", "Low (dB)", 0.0, -20.0, 20.0, 0.1)
+            p.add_float_slider("mid", "Mid (dB)", 0.0, -20.0, 20.0, 0.1)
+            p.add_float_slider("high", "High (dB)", 0.0, -20.0, 20.0, 0.1)
+        },
+        "noise_suppress_filter" | "noise_suppress_filter_v2" => {
+            p.add_int_slider("suppress_level", "Suppress Level (dB)", -30, -60, 0, 1)
+            let _lt = p.add_list("method", "Method", .Dropdown, "rnnoise")
+            p.add_item("method", "rnnoise", "RNNoise")
+            p.add_item("method", "speex", "Speex")
+        },
+        _ => {},
+    }
+    p
+}
+
+/// Registry metadata for every built-in filter.
+pub fn filter_type_infos() -> Vec<SourceTypeInfo> {
+    let ids = [
+        "crop_filter", "color_filter", "color_filter_v2", "chroma_key_filter", "chroma_key_filter_v2",
+        "color_key_filter", "color_key_filter_v2", "luma_key_filter", "luma_key_filter_v2",
+        "scale_filter", "scroll_filter", "sharpness_filter", "mask_filter", "mask_filter_v2",
+        "clut_filter", "async_delay_filter", "gpu_delay", "gain_filter", "noise_gate_filter",
+        "compressor_filter", "limiter_filter", "expander_filter", "upward_compressor_filter",
+        "basic_eq_filter", "invert_polarity_filter", "noise_suppress_filter", "noise_suppress_filter_v2",
+    ]
+    let out = Vec.new()
+    for id in ids {
+        let kind = filter_kind_for(id)
+        let flags: u32 = if filter_is_audio_kind(kind) { SOURCE_AUDIO } else { SOURCE_VIDEO }
+        out.push(SourceTypeInfo { id: id.clone(), name: filter_display_name(id), kind: .Filter, output_flags: flags, caps: 0 })
+    }
+    out
+}
+
+test "crop and color correction" {
+    let f = Frame.filled(10, 8, 100, 100, 100, 255)
+    let crop = make_filter(1, "crop", "crop_filter", {
+        let d = Data.new()
+        d.set_bool("relative", false)
+        d.set_int("left", 2)
+        d.set_int("top", 1)
+        d.set_int("cx", 5)
+        d.set_int("cy", 6)
+        d
+    })
+    let out = apply_video_filter(f, mut crop, 0, 16.0)
+    assert out.width == 5 && out.height == 6
+    assert out.get_pixel(0, 0) == (100, 100, 100, 255)
+
+    // Relative mode crops pixels from each edge (OBS crop/pad filter).
+    let rel = make_filter(4, "crop-rel", "crop_filter", {
+        let d = Data.new()
+        d.set_bool("relative", true)
+        d.set_int("left", 2)
+        d.set_int("right", 3)
+        d.set_int("top", 1)
+        d.set_int("bottom", 1)
+        d
+    })
+    let rout = apply_video_filter(f, mut rel, 0, 16.0)
+    assert rout.width == 5 && rout.height == 6
+
+    let bright = make_filter(2, "color", "color_filter_v2", {
+        let d = Data.new()
+        d.set_double("brightness", 0.2)
+        d.set_double("opacity", 0.5)
+        d
+    })
+    let base = Frame.filled(2, 2, 100, 100, 100, 255)
+    let b = apply_video_filter(base, mut bright, 0, 16.0)
+    assert b.get_pixel(0, 0).0 > 140
+    assert (b.get_pixel(0, 0).3.to_i32() - 128).abs() <= 2
+
+    let gray = make_filter(3, "sat", "color_filter", {
+        let d = Data.new()
+        d.set_double("saturation", -1.0)
+        d
+    })
+    let color = Frame.filled(1, 1, 255, 0, 0, 255)
+    let g = apply_video_filter(color, mut gray, 0, 16.0)
+    let p = g.get_pixel(0, 0)
+    assert p.0 == p.1 && p.1 == p.2
+}
+
+test "chroma, color and luma keys" {
+    let chroma = make_filter(1, "ck", "chroma_key_filter_v2", Data.new())
+    let f = Frame.new(2, 1)
+    f.set_pixel(0, 0, 0, 255, 0, 255)
+    f.set_pixel(1, 0, 255, 0, 0, 255)
+    let out = apply_video_filter(f, mut chroma, 0, 16.0)
+    assert out.get_pixel(0, 0).3 == 0
+    assert out.get_pixel(1, 0).3 == 255
+
+    let color_key = make_filter(2, "colork", "color_key_filter_v2", Data.new())
+    let f2 = Frame.new(2, 1)
+    f2.set_pixel(0, 0, 0, 255, 0, 255)
+    f2.set_pixel(1, 0, 20, 40, 200, 255)
+    let out2 = apply_video_filter(f2, mut color_key, 0, 16.0)
+    assert out2.get_pixel(0, 0).3 == 0
+    assert out2.get_pixel(1, 0).3 == 255
+
+    let luma = make_filter(3, "lk", "luma_key_filter", {
+        let d = Data.new()
+        d.set_double("luma_min", 0.1)
+        d
+    })
+    let f3 = Frame.new(3, 1)
+    f3.set_pixel(0, 0, 0, 0, 0, 255)
+    f3.set_pixel(1, 0, 128, 128, 128, 255)
+    f3.set_pixel(2, 0, 255, 255, 255, 255)
+    let out3 = apply_video_filter(f3, mut luma, 0, 16.0)
+    assert out3.get_pixel(0, 0).3 == 0
+    assert out3.get_pixel(1, 0).3 == 255
+    assert out3.get_pixel(2, 0).3 == 255
+}
+
+test "scale, scroll, sharpen and mask filters" {
+    let f = Frame.filled(8, 8, 200, 100, 50, 255)
+    let scale = make_filter(1, "sc", "scale_filter", {
+        let d = Data.new()
+        d.set_string("resolution", "4x4")
+        d.set_string("sampling", "area")
+        d
+    })
+    let small = apply_video_filter(f, mut scale, 0, 16.0)
+    assert small.width == 4 && small.height == 4
+    assert small.get_pixel(1, 1).0 == 200
+
+    let scroll = make_filter(2, "scroll", "scroll_filter", {
+        let d = Data.new()
+        d.set_double("speed_x", 1.0)
+        d
+    })
+    let sc = Frame.new(4, 1)
+    sc.set_pixel(0, 0, 255, 0, 0, 255)
+    let shifted = apply_video_filter(sc, mut scroll, 10, 100.0)
+    assert shifted.get_pixel(1, 0).0 == 255
+    assert shifted.get_pixel(0, 0).0 == 0
+
+    let sharp = make_filter(3, "sh", "sharpness_filter", Data.new())
+    let edge = Frame.filled(3, 3, 100, 100, 100, 255)
+    edge.set_pixel(1, 1, 200, 200, 200, 255)
+    let sh = apply_video_filter(edge, mut sharp, 0, 16.0)
+    assert sh.get_pixel(1, 1).0 > 200
+
+    let mask = make_filter(4, "mask", "mask_filter_v2", {
+        let d = Data.new()
+        d.set_int("color", 0x00FF00)
+        d
+    })
+    let mf = Frame.new(2, 1)
+    mf.set_pixel(0, 0, 0, 255, 0, 255)
+    mf.set_pixel(1, 0, 10, 20, 30, 255)
+    let masked = apply_video_filter(mf, mut mask, 0, 16.0)
+    assert masked.get_pixel(0, 0).3 == 0
+    assert masked.get_pixel(1, 0).3 == 255
+}
+
+test "lut parsing and trilinear sample" {
+    let cube = "TITLE \"invert\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+    let lut = parse_cube(cube)
+    assert lut is .Some(_)
+    let l = lut ?? CubeLut { size: 2, data: Vec.new() }
+    assert l.size == 2 && l.data.len() == 24
+    let (r, g, b) = lut_sample(l, 0.0, 0.0, 0.0)
+    assert r == 0.0 && g == 0.0 && b == 0.0
+    let (r2, g2, b2) = lut_sample(l, 1.0, 1.0, 1.0)
+    assert r2 == 1.0 && g2 == 1.0 && b2 == 1.0
+    let (r3, g3, b3) = lut_sample(l, 0.5, 0.0, 1.0)
+    assert (r3 - 0.5).abs() < 0.001 && g3.abs() < 0.001 && (b3 - 1.0).abs() < 0.001
+    let f = make_filter(1, "lut", "clut_filter", {
+        let d = Data.new()
+        d.set_double("clut_amount", 1.0)
+        d
+    })
+    let with_lut = Filter { lut: .Some(l), ..f }
+    let img = Frame.filled(1, 1, 0, 0, 0, 255)
+    let out = apply_video_filter(img, mut with_lut, 0, 16.0)
+    assert out.get_pixel(0, 0).0 == 0
+}
+
+test "async delay queues frames" {
+    let d = Data.new()
+    d.set_int("delay_ms", 32)
+    let delay = make_filter(1, "delay", "async_delay_filter", d)
+    let a = Frame.filled(1, 1, 255, 0, 0, 255)
+    let b = Frame.filled(1, 1, 0, 255, 0, 255)
+    let out0 = apply_video_filter(a, mut delay, 0, 16.0)
+    assert out0.get_pixel(0, 0).3 == 0
+    let out1 = apply_video_filter(b, mut delay, 1, 16.0)
+    assert out1.get_pixel(0, 0).3 == 0
+    let out2 = apply_video_filter(Frame.filled(1, 1, 0, 0, 255, 255), mut delay, 2, 16.0)
+    assert out2.get_pixel(0, 0) == (255, 0, 0, 255)
+}
+
+test "audio filters" {
+    let tone = AudioBuffer.tone(48000, .Mono, 4800, 440.0, 0.5, .Sine, 0.0)
+    let gain = make_filter(1, "g", "gain_filter", {
+        let d = Data.new()
+        d.set_double("db", -6.0206)
+        d
+    })
+    let out = tone.clone()
+    apply_audio_filter(mut out, mut gain)
+    assert (out.peak() - 0.25).abs() < 0.01
+
+    let inv = make_filter(2, "inv", "invert_polarity_filter", Data.new())
+    let inverted = tone.clone()
+    apply_audio_filter(mut inverted, mut inv)
+    assert (inverted.data[0][5] + tone.data[0][5]).abs() < 0.0001
+
+    let lim = make_filter(3, "lim", "limiter_filter", {
+        let d = Data.new()
+        d.set_double("threshold", -6.0206)
+        d
+    })
+    let limited = AudioBuffer.tone(48000, .Mono, 4800, 440.0, 1.0, .Sine, 0.0)
+    apply_audio_filter(mut limited, mut lim)
+    assert limited.peak() <= 0.51
+
+    let comp = make_filter(4, "comp", "compressor_filter", {
+        let d = Data.new()
+        d.set_double("threshold", -20.0)
+        d.set_double("ratio", 10.0)
+        d
+    })
+    let compressed = AudioBuffer.tone(48000, .Mono, 4800, 440.0, 0.9, .Sine, 0.0)
+    let in_rms = compressed.rms()
+    apply_audio_filter(mut compressed, mut comp)
+    assert compressed.rms() < in_rms * 0.5
+    assert compressed.data[0][2427] < 0.3
+
+    let gate = make_filter(5, "gate", "noise_gate_filter", {
+        let d = Data.new()
+        d.set_double("open_threshold", -26.0)
+        d.set_double("close_threshold", -32.0)
+        d
+    })
+    let gated = AudioBuffer.tone(48000, .Mono, 4800, 440.0, 0.01, .Sine, 0.0)
+    apply_audio_filter(mut gated, mut gate)
+    assert gated.peak() < 0.01
+
+    let eq = make_filter(6, "eq", "basic_eq_filter", {
+        let d = Data.new()
+        d.set_double("low", 6.0)
+        d
+    })
+    let boosted = tone.clone()
+    apply_audio_filter(mut boosted, mut eq)
+    assert boosted.peak() > tone.peak()
+}
+

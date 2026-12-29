@@ -1,0 +1,2609 @@
+/// OBS WebSocket v5 server (plugins/obs-websocket): HTTP upgrade handshake,
+/// RFC 6455 framing, Hello/Identify authentication (SHA-256 challenge), the
+/// request/response API and event dispatch over the OBS context.
+namespace obs
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_PROTOCOL_VERSION: str = "5.5.0"
+pub const WS_RPC_VERSION: i64 = 1
+
+pub const WS_OP_HELLO: u8 = 0
+pub const WS_OP_IDENTIFY: u8 = 1
+pub const WS_OP_IDENTIFIED: u8 = 2
+pub const WS_OP_REIDENTIFY: u8 = 3
+pub const WS_OP_EVENT: u8 = 5
+pub const WS_OP_REQUEST: u8 = 6
+pub const WS_OP_REQUEST_RESPONSE: u8 = 7
+pub const WS_OP_REQUEST_BATCH: u8 = 8
+pub const WS_OP_REQUEST_BATCH_RESPONSE: u8 = 9
+
+pub const WS_INTENT_GENERAL: u32 = 1 << 0
+pub const WS_INTENT_CONFIG: u32 = 1 << 1
+pub const WS_INTENT_SCENES: u32 = 1 << 2
+pub const WS_INTENT_INPUTS: u32 = 1 << 3
+pub const WS_INTENT_TRANSITIONS: u32 = 1 << 4
+pub const WS_INTENT_FILTERS: u32 = 1 << 5
+pub const WS_INTENT_OUTPUTS: u32 = 1 << 6
+pub const WS_INTENT_SCENE_ITEMS: u32 = 1 << 7
+pub const WS_INTENT_MEDIA_INPUTS: u32 = 1 << 8
+pub const WS_INTENT_VENDORS: u32 = 1 << 9
+pub const WS_INTENT_UI: u32 = 1 << 10
+pub const WS_INTENT_ALL: u32 = 2047
+
+// ---------------------------------------------------------------------------
+// Handshake and framing helpers
+// ---------------------------------------------------------------------------
+
+/// Sec-WebSocket-Accept value: base64(SHA-1(key + GUID)).
+pub fn ws_accept_key(client_key: str) -> str {
+    let combined = "${client_key}${WS_GUID}"
+    let digest = std.crypto.sha1(std.bytes.of_str(combined))
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// OBS WebSocket v5 authentication response:
+/// secret = base64(sha256(password + salt)); auth = base64(sha256(secret + challenge)).
+pub fn ws_auth_string(password: str, salt: str, challenge: str) -> str {
+    let secret_digest = std.crypto.sha256(std.bytes.of_str("${password}${salt}"))
+    let secret = std.enc.base64_str(secret_digest, .Standard)
+    let auth_digest = std.crypto.sha256(std.bytes.of_str("${secret}${challenge}"))
+    std.enc.base64_str(auth_digest, .Standard)
+}
+
+/// Parse an HTTP header value from a raw request (case-insensitive name).
+pub fn ws_header(request: str, name: str) -> Option<str> {
+    let target = name.lower()
+    let lines = std.text.split(request, "\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        match std.text.find_sub_in(line, 0, line.len(), ":") {
+            .Some(c) => {
+                let key = line[0..c].trim().lower()
+                if key == target {
+                    return .Some(line[(c + 1)..line.len()].trim().clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn ws_is_upgrade_request(request: str) -> bool {
+    match ws_header(request, "sec-websocket-key") {
+        .Some(_) => {},
+        .None => return false,
+    }
+    match ws_header(request, "upgrade") {
+        .Some(u) => u.lower() == "websocket",
+        .None => false,
+    }
+}
+
+/// 101 Switching Protocols response for a valid upgrade request.
+pub fn ws_upgrade_response(request: str) -> Option<str> {
+    if !ws_is_upgrade_request(request) { return .None }
+    let key = ws_header(request, "sec-websocket-key") ?? return .None
+    let accept = ws_accept_key(key)
+    .Some("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n")
+}
+
+/// Encode a WebSocket frame (server frames are unmasked; client frames masked).
+pub fn ws_encode_frame(opcode: u8, payload: Vec<u8>, mask: bool, mask_key: [u8; 4]) -> Vec<u8> {
+    let out = Vec.new()
+    out.push_byte(0x80 | (opcode & 0x0f))
+    let n = payload.len()
+    let mbit: u8 = if mask { 0x80 } else { 0 }
+    if n < 126 {
+        out.push_byte(mbit | n.to_u8())
+    } else if n <= 65535 {
+        out.push_byte(mbit | 126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(mbit | 127)
+        out.push_u64_be(n)
+    }
+    if mask {
+        out.push_byte(mask_key[0])
+        out.push_byte(mask_key[1])
+        out.push_byte(mask_key[2])
+        out.push_byte(mask_key[3])
+        for i in 0..n {
+            out.push_byte(payload[i] ^ mask_key[i % 4])
+        }
+    } else {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+pub struct WsFrame {
+    pub fin: bool = true
+    pub opcode: u8 = 0
+    pub payload: Vec<u8> = Vec.new()
+}
+
+/// Decode the first WebSocket frame from a byte buffer; returns the frame and
+/// the number of bytes consumed, or None when more bytes are needed.
+pub fn ws_decode_frame(bytes: Vec<u8>) -> Option<(WsFrame, u64)> {
+    if bytes.len() < 2 { return .None }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0f
+    let masked = (b1 & 0x80) != 0
+    let len: u64 = (b1 & 0x7f).to_u64()
+    let at: u64 = 2
+    if len == 126 {
+        if bytes.len() < 4 { return .None }
+        len = std.bytes.load_u16_be(bytes, 2).to_u64()
+        at = 4
+    } else if len == 127 {
+        if bytes.len() < 10 { return .None }
+        len = std.bytes.load_u64_be(bytes, 2)
+        at = 10
+    }
+    let mask_key: [u8; 4] = [0, 0, 0, 0]
+    if masked {
+        if bytes.len() < at + 4 { return .None }
+        mask_key = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
+        at += 4
+    }
+    if bytes.len() < at + len { return .None }
+    let payload = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        let b = bytes[at + i]
+        if masked { payload.push(b ^ mask_key[i % 4]) } else { payload.push(b) }
+    }
+    .Some((WsFrame { fin, opcode, payload }, at + len))
+}
+
+/// Encode a server close frame with a status code.
+pub fn ws_close_frame(code: u16, reason: str) -> Vec<u8> {
+    let p = Vec.new()
+    p.push_u16_be(code)
+    p.push_str(reason)
+    ws_encode_frame(8, p, false, [0, 0, 0, 0])
+}
+
+// ---------------------------------------------------------------------------
+// Session and protocol messages
+// ---------------------------------------------------------------------------
+
+pub struct WsSession {
+    pub identified: bool = false
+    pub auth_failed: bool = false,
+    pub password: str = ""
+    pub salt: str = ""
+    pub challenge: str = ""
+    pub event_subscriptions: u32 = 33
+    pub negotiated_rpc: i64 = 1
+    pub incoming: u64 = 0
+    pub outgoing: u64 = 0
+    pub events: Vec<str> = Vec.new()
+}
+
+pub fn ws_make_session(password: str, salt: str, challenge: str) -> WsSession {
+    WsSession { password: password.clone(), salt: salt.clone(), challenge: challenge.clone() }
+}
+
+priv fn ws_msg(op: u8, d: Data) -> str {
+    let outer = Data.new()
+    outer.set_int("op", op.to_i64())
+    outer.set_obj("d", d.clone())
+    outer.to_json()
+}
+
+pub fn ws_hello_json(s: WsSession) -> str {
+    let d = Data.new()
+    d.set_string("obsWebSocketVersion", WS_PROTOCOL_VERSION)
+    d.set_int("rpcVersion", WS_RPC_VERSION)
+    d.set_int("eventSubscriptions", s.event_subscriptions.to_i64())
+    if s.password.len() > 0 {
+        let auth = Data.new()
+        auth.set_string("challenge", s.challenge)
+        auth.set_string("salt", s.salt)
+        d.set_obj("authentication", auth.clone())
+    }
+    ws_msg(WS_OP_HELLO, d)
+}
+
+pub fn ws_identified_json(s: WsSession) -> str {
+    let d = Data.new()
+    d.set_int("negotiatedRpcVersion", s.negotiated_rpc)
+    ws_msg(WS_OP_IDENTIFIED, d)
+}
+
+priv fn ws_status_data(ok: bool, code: u16, comment: str) -> Data {
+    let st = Data.new()
+    st.set_bool("result", ok)
+    st.set_int("code", code.to_i64())
+    if !ok && comment.len() > 0 { st.set_string("comment", comment) }
+    st
+}
+
+priv fn ws_response_json(request_type: str, request_id: str, r: WsResult) -> str {
+    let d = Data.new()
+    d.set_string("requestType", request_type)
+    d.set_string("requestId", request_id)
+    d.set_obj("requestStatus", ws_status_data(r.ok, r.code, r.comment))
+    if r.ok && r.data.len() > 0 { d.set_obj("responseData", r.data.clone()) }
+    ws_msg(WS_OP_REQUEST_RESPONSE, d)
+}
+
+pub fn ws_event_json(event_type: str, intent: u32, data: Data) -> str {
+    let d = Data.new()
+    d.set_string("eventType", event_type)
+    d.set_int("eventIntent", intent.to_i64())
+    if data.len() > 0 { d.set_obj("eventData", data.clone()) }
+    ws_msg(WS_OP_EVENT, d)
+}
+
+pub struct WsResult {
+    pub ok: bool = true
+    pub code: u16 = 100
+    pub comment: str = ""
+    pub data: Data = Data.new()
+}
+
+pub fn ws_ok(data: Data) -> WsResult {
+    WsResult { ok: true, code: 100, comment: "", data: data.clone() }
+}
+
+pub fn ws_fail(code: u16, comment: str) -> WsResult {
+    WsResult { ok: false, code, comment: comment.clone(), data: Data.new() }
+}
+
+/// Process one incoming text message and return the text messages to send back
+/// (Identified, RequestResponse, RequestBatchResponse, Events).
+pub fn ws_handle_message(mut ctx: ObsContext, mut s: WsSession, text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    s.incoming += 1
+    let msg = Data.from_json(text) catch { obs.JsonError { .. } => return out }
+    let op = msg.get_int("op")
+    let d = msg.get_obj("d")
+    if op == WS_OP_IDENTIFY.to_i64() || op == WS_OP_REIDENTIFY.to_i64() {
+        if op == WS_OP_REIDENTIFY.to_i64() {
+            if !s.identified {
+                s.auth_failed = true
+                return out
+            }
+        } else if s.password.len() > 0 {
+            let expected = ws_auth_string(s.password, s.salt, s.challenge)
+            let given = d.get_string("authentication")
+            if given != expected {
+                s.auth_failed = true
+                return out
+            }
+        }
+        let rpc = d.get_int_or("rpcVersion", 1)
+        if rpc < 1 || rpc > WS_RPC_VERSION {
+            s.auth_failed = true
+            return out
+        }
+        s.negotiated_rpc = rpc
+        if d.has("eventSubscriptions") {
+            let subs = d.get_int("eventSubscriptions")
+            s.event_subscriptions = if subs < 0 { 0 } else { subs.to_u32() }
+        }
+        s.identified = true
+        out.push(ws_identified_json(s))
+    } else if op == WS_OP_REQUEST.to_i64() {
+        if !s.identified {
+            s.auth_failed = true
+            return out
+        }
+        let rtype = d.get_string("requestType")
+        let rid = d.get_string("requestId")
+        let rdata = d.get_obj("requestData")
+        let r = ws_handle_request(mut ctx, mut s, rtype, rdata)
+        out.push(ws_response_json(rtype, rid, r))
+    } else if op == WS_OP_REQUEST_BATCH.to_i64() {
+        if !s.identified {
+            s.auth_failed = true
+            return out
+        }
+        let batch_id = d.get_string("requestId")
+        let reqs = d.get_array("requests")
+        let halt = d.get_bool("haltOnFailure")
+        let halted = false
+        let results: Vec<DataValue> = Vec.new()
+        for item in reqs {
+            if halted { break }
+            match item {
+                .Object(req) => {
+                    let rtype = req.get_string("requestType")
+                    let rid = req.get_string("requestId")
+                    let rdata = req.get_obj("requestData")
+                    let r = ws_handle_request(mut ctx, mut s, rtype, rdata)
+                    let rd = Data.new()
+                    rd.set_string("requestType", rtype)
+                    rd.set_string("requestId", rid)
+                    rd.set_obj("requestStatus", ws_status_data(r.ok, r.code, r.comment))
+                    if r.ok && r.data.len() > 0 { rd.set_obj("responseData", r.data.clone()) }
+                    results.push(.Object(rd))
+                    if !r.ok && halt { halted = true }
+                },
+                _ => {},
+            }
+        }
+        let resp = Data.new()
+        resp.set_string("requestId", batch_id)
+        resp.set_array("results", move results)
+        out.push(ws_msg(WS_OP_REQUEST_BATCH_RESPONSE, resp))
+    }
+    let evn = s.events.len()
+    for i in 0..evn {
+        out.push(s.events[i].clone())
+    }
+    s.events.clear()
+    for _ in 0..out.len() { s.outgoing += 1 }
+    out
+}
+
+priv fn ws_handle_request(mut ctx: ObsContext, mut s: WsSession, request_type: str, request_data: Data) -> WsResult {
+    let before = ctx.signals.emitted
+    let r = if request_type == "BroadcastCustomEvent" {
+        let evd = request_data.get_obj("eventData")
+        let ev = Data.new()
+        ev.set_string("eventType", "CustomEvent")
+        ev.set_int("eventIntent", WS_INTENT_GENERAL.to_i64())
+        ev.set_obj("eventData", evd.clone())
+        s.events.push(ws_msg(WS_OP_EVENT, ev))
+        ws_ok(Data.new())
+    } else {
+        ws_dispatch_request(mut ctx, request_type, request_data)
+    }
+    let count = ctx.signals.emitted - before
+    let logn = ctx.signals.log.len()
+    let start = if count >= logn { 0 } else { logn - count }
+    for i in start..logn {
+        let ev = ctx.signals.log[i].clone()
+        match ws_signal_to_event(ctx, ev) {
+            .Some(e) => {
+                if (s.event_subscriptions & e.1) != 0 {
+                    s.events.push(ws_event_json(e.0, e.1, e.2))
+                }
+            },
+            .None => {},
+        }
+    }
+    r
+}
+
+/// Map an internal context signal to an OBS WebSocket event (type, intent, data).
+priv fn ws_signal_to_event(ctx: ObsContext, ev: SignalEvent) -> Option<(str, u32, Data)> {
+    let name = ev.name
+    if name == SIGNAL_PROGRAM_SCENE_CHANGED {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            return .Some(("CurrentProgramSceneChanged", WS_INTENT_SCENES, d))
+    }
+    if name == SIGNAL_PREVIEW_SCENE_CHANGED {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            return .Some(("CurrentPreviewSceneChanged", WS_INTENT_SCENES, d))
+    }
+    if name == SIGNAL_SCENE_ITEM_VISIBLE {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            d.set_int("sceneItemId", ev.params.get_int("item_id"))
+            d.set_bool("sceneItemEnabled", ev.params.get_bool("item_visible"))
+            return .Some(("SceneItemEnableStateChanged", WS_INTENT_SCENE_ITEMS, d))
+    }
+    if name == SIGNAL_SCENE_ITEM_LOCKED {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            d.set_int("sceneItemId", ev.params.get_int("item_id"))
+            d.set_bool("sceneItemLocked", ev.params.get_bool("item_locked"))
+            return .Some(("SceneItemLockStateChanged", WS_INTENT_SCENE_ITEMS, d))
+    }
+    if name == SIGNAL_SCENE_ITEM_ADD {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            let sid = ev.params.get_int("source_id").to_u64()
+            d.set_string("sourceName", ctx.source_name(sid))
+            d.set_int("sceneItemId", ev.params.get_int("item_id"))
+            return .Some(("SceneItemCreated", WS_INTENT_SCENE_ITEMS, d))
+    }
+    if name == SIGNAL_SCENE_ITEM_REMOVE {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            d.set_int("sceneItemId", ev.params.get_int("item_id"))
+            return .Some(("SceneItemRemoved", WS_INTENT_SCENE_ITEMS, d))
+    }
+    if name == SIGNAL_SCENE_ITEM_SELECT {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            d.set_int("sceneItemId", ev.params.get_int("item_id"))
+            return .Some(("SceneItemSelected", WS_INTENT_SCENE_ITEMS, d))
+    }
+    if name == SIGNAL_SCENE_ITEM_DESELECT {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            d.set_int("sceneItemId", ev.params.get_int("item_id"))
+            return .Some(("SceneItemDeselected", WS_INTENT_SCENE_ITEMS, d))
+    }
+    if name == SIGNAL_SCENE_ITEM_ORDER {
+            let d = Data.new()
+            d.set_string("sceneName", ctx.source_name(ev.target))
+            let items: Vec<DataValue> = Vec.new()
+            match ctx.get_scene(ev.target) {
+                .Some(sc) => {
+                    for it in sc.items {
+                        let e = Data.new()
+                        e.set_int("sceneItemId", it.id.to_i64())
+                        items.push(.Object(e))
+                    }
+                },
+                .None => {},
+            }
+            d.set_array("sceneItems", move items)
+            return .Some(("SceneItemListReindexed", WS_INTENT_SCENE_ITEMS, d))
+    }
+    if name == SIGNAL_SOURCE_MUTE {
+            let d = Data.new()
+            d.set_string("inputName", ctx.source_name(ev.target))
+            d.set_bool("inputMuted", ev.params.get_bool("muted"))
+            return .Some(("InputMuteStateChanged", WS_INTENT_INPUTS, d))
+    }
+    if name == SIGNAL_SOURCE_VOLUME {
+            let d = Data.new()
+            d.set_string("inputName", ctx.source_name(ev.target))
+            let db = ev.params.get_double("db").to_f32()
+            d.set_double("inputVolumeDb", db.to_f64())
+            d.set_double("inputVolumeMul", db_to_mul(db).to_f64())
+            return .Some(("InputVolumeChanged", WS_INTENT_INPUTS, d))
+    }
+    if name == SIGNAL_SOURCE_CREATE {
+            let d = Data.new()
+            d.set_string("inputName", ev.params.get_string("name"))
+            let kind = match ctx.get_source(ev.target) {
+                .Some(s) => s.source_type.clone(),
+                .None => "",
+            }
+            d.set_string("inputKind", kind)
+            d.set_string("unversionedInputKind", kind)
+            return .Some(("InputCreated", WS_INTENT_INPUTS, d))
+    }
+    if name == SIGNAL_SOURCE_FILTER_ENABLE {
+            let d = Data.new()
+            d.set_string("sourceName", ctx.source_name(ev.target))
+            let fid = ev.params.get_int("filter_id").to_u64()
+            let fname = ""
+            match ctx.get_source(ev.target) {
+                .Some(s) => match s.get_filter(fid) {
+                    .Some(f) => { fname = f.name.clone() },
+                    .None => {},
+                },
+                .None => {},
+            }
+            d.set_string("filterName", fname)
+            d.set_bool("filterEnabled", ev.params.get_bool("filter_enabled"))
+            return .Some(("SourceFilterEnableStateChanged", WS_INTENT_FILTERS, d))
+    }
+    if name == SIGNAL_TRANSITION_START {
+            let d = Data.new()
+            d.set_string("transitionName", match ctx.get_transition(ev.target) {
+                .Some(t) => t.name.clone(),
+                .None => "",
+            })
+            return .Some(("SceneTransitionStarted", WS_INTENT_TRANSITIONS, d))
+    }
+    if name == SIGNAL_TRANSITION_STOP {
+            let d = Data.new()
+            d.set_string("transitionName", match ctx.get_transition(ev.target) {
+                .Some(t) => t.name.clone(),
+                .None => "",
+            })
+            return .Some(("SceneTransitionEnded", WS_INTENT_TRANSITIONS, d))
+    }
+    if name == SIGNAL_STUDIO_MODE_CHANGED {
+            let d = Data.new()
+            d.set_bool("studioModeEnabled", ev.params.get_bool("studio_mode"))
+            return .Some(("StudioModeStateChanged", WS_INTENT_UI, d))
+    }
+    if name == SIGNAL_RECORD_START {
+            let d = Data.new()
+            d.set_bool("outputActive", true)
+            d.set_string("outputState", "OBS_WEBSOCKET_OUTPUT_STARTED")
+            return .Some(("RecordStateChanged", WS_INTENT_OUTPUTS, d))
+    }
+    if name == SIGNAL_RECORD_STOP {
+            let d = Data.new()
+            d.set_bool("outputActive", false)
+            d.set_string("outputState", "OBS_WEBSOCKET_OUTPUT_STOPPED")
+            return .Some(("RecordStateChanged", WS_INTENT_OUTPUTS, d))
+    }
+    if name == SIGNAL_STREAM_START {
+            let d = Data.new()
+            d.set_bool("outputActive", true)
+            d.set_string("outputState", "OBS_WEBSOCKET_OUTPUT_STARTED")
+            return .Some(("StreamStateChanged", WS_INTENT_OUTPUTS, d))
+    }
+    if name == SIGNAL_STREAM_STOP {
+            let d = Data.new()
+            d.set_bool("outputActive", false)
+            d.set_string("outputState", "OBS_WEBSOCKET_OUTPUT_STOPPED")
+            return .Some(("StreamStateChanged", WS_INTENT_OUTPUTS, d))
+    }
+    if name == SIGNAL_SCENE_LIST_CHANGED {
+            let d = Data.new()
+            let arr: Vec<DataValue> = Vec.new()
+            for sc in ctx.scenes {
+                if sc.is_group { continue }
+                let e = Data.new()
+                e.set_string("sceneName", sc.name)
+                arr.push(.Object(e))
+            }
+            d.set_array("scenes", move arr)
+            return .Some(("SceneListChanged", WS_INTENT_SCENES, d))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Request dispatch
+// ---------------------------------------------------------------------------
+
+priv fn obs_bounds_name(b: BoundsType) -> str {
+    match b {
+        .None => "OBS_BOUNDS_NONE",
+        .Stretch => "OBS_BOUNDS_STRETCH",
+        .ScaleInner => "OBS_BOUNDS_SCALE_INNER",
+        .ScaleOuter => "OBS_BOUNDS_SCALE_OUTER",
+        .ScaleToWidth => "OBS_BOUNDS_SCALE_TO_WIDTH",
+        .ScaleToHeight => "OBS_BOUNDS_SCALE_TO_HEIGHT",
+        .MaxOnly => "OBS_BOUNDS_MAX_ONLY",
+    }
+}
+
+priv fn obs_bounds_from_name(name: str) -> BoundsType {
+    match name {
+        "OBS_BOUNDS_STRETCH" => .Stretch,
+        "OBS_BOUNDS_SCALE_INNER" => .ScaleInner,
+        "OBS_BOUNDS_SCALE_OUTER" => .ScaleOuter,
+        "OBS_BOUNDS_SCALE_TO_WIDTH" => .ScaleToWidth,
+        "OBS_BOUNDS_SCALE_TO_HEIGHT" => .ScaleToHeight,
+        "OBS_BOUNDS_MAX_ONLY" => .MaxOnly,
+        _ => .None,
+    }
+}
+
+priv fn obs_blend_name(b: BlendingType) -> str {
+    match b {
+        .Normal => "OBS_BLEND_NORMAL",
+        .Additive => "OBS_BLEND_ADDITIVE",
+        .Subtract => "OBS_BLEND_SUBTRACT",
+        .Screen => "OBS_BLEND_SCREEN",
+        .Multiply => "OBS_BLEND_MULTIPLY",
+        .Lighten => "OBS_BLEND_LIGHTEN",
+        .Darken => "OBS_BLEND_DARKEN",
+    }
+}
+
+priv fn obs_blend_from_name(name: str) -> BlendingType {
+    match name {
+        "OBS_BLEND_ADDITIVE" => .Additive,
+        "OBS_BLEND_SUBTRACT" => .Subtract,
+        "OBS_BLEND_SCREEN" => .Screen,
+        "OBS_BLEND_MULTIPLY" => .Multiply,
+        "OBS_BLEND_LIGHTEN" => .Lighten,
+        "OBS_BLEND_DARKEN" => .Darken,
+        _ => .Normal,
+    }
+}
+
+/// Source pixel dimensions (scene/group sources report canvas or group bounds).
+pub fn source_dimensions(ctx: ObsContext, source_id: u64) -> (u32, u32) {
+    match ctx.get_source(source_id) {
+        .Some(s) => {
+            let composite = match s.kind {
+                .Scene { } | .Group { } => true,
+                _ => false,
+            }
+            if composite {
+                match ctx.get_scene(source_id) {
+                    .Some(sc) => {
+                        if sc.is_group && sc.width > 0 && sc.height > 0 { return (sc.width, sc.height) }
+                        return (ctx.video.base_width, ctx.video.base_height)
+                    },
+                    .None => {},
+                }
+            }
+            (s.width, s.height)
+        },
+        .None => (0, 0),
+    }
+}
+
+/// Scene item transform in OBS WebSocket GetSceneItemTransform format.
+pub fn ws_transform_data(ctx: ObsContext, item: SceneItem) -> Data {
+    let (sw, sh) = source_dimensions(ctx, item.source_id)
+    let layout = item_layout(sw, sh, item.transform, item.crop)
+    let t = item.transform
+    let d = Data.new()
+    d.set_double("positionX", t.pos.x.to_f64())
+    d.set_double("positionY", t.pos.y.to_f64())
+    d.set_double("rotation", t.rot.to_f64())
+    d.set_double("scaleX", t.scale.x.to_f64())
+    d.set_double("scaleY", t.scale.y.to_f64())
+    d.set_int("alignment", t.alignment.to_i64())
+    d.set_string("boundsType", obs_bounds_name(t.bounds_type))
+    d.set_int("boundsAlignment", t.bounds_alignment.to_i64())
+    d.set_double("boundsWidth", t.bounds.x.to_f64())
+    d.set_double("boundsHeight", t.bounds.y.to_f64())
+    d.set_int("cropLeft", item.crop.left.to_i64())
+    d.set_int("cropTop", item.crop.top.to_i64())
+    d.set_int("cropRight", item.crop.right.to_i64())
+    d.set_int("cropBottom", item.crop.bottom.to_i64())
+    d.set_double("width", layout.box_w.to_f64())
+    d.set_double("height", layout.box_h.to_f64())
+    d.set_double("sourceWidth", sw.to_f64())
+    d.set_double("sourceHeight", sh.to_f64())
+    d.set_string("blendMode", obs_blend_name(item.blend_type))
+    d
+}
+
+/// Apply OBS WebSocket SetSceneItemTransform fields to a scene item.
+pub fn ws_apply_transform(item: SceneItem, d: Data) -> SceneItem {
+    let out = item.clone()
+    let t = out.transform
+    if d.has("positionX") { t.pos.x = d.get_double("positionX").to_f32() }
+    if d.has("positionY") { t.pos.y = d.get_double("positionY").to_f32() }
+    if d.has("rotation") { t.rot = d.get_double("rotation").to_f32() }
+    if d.has("scaleX") { t.scale.x = d.get_double("scaleX").to_f32() }
+    if d.has("scaleY") { t.scale.y = d.get_double("scaleY").to_f32() }
+    if d.has("alignment") { t.alignment = d.get_int("alignment").to_u32() }
+    if d.has("boundsType") { t.bounds_type = obs_bounds_from_name(d.get_string("boundsType")) }
+    if d.has("boundsAlignment") { t.bounds_alignment = d.get_int("boundsAlignment").to_u32() }
+    if d.has("boundsWidth") { t.bounds.x = d.get_double("boundsWidth").to_f32() }
+    if d.has("boundsHeight") { t.bounds.y = d.get_double("boundsHeight").to_f32() }
+    out.transform = t
+    if d.has("cropLeft") { out.crop.left = std.num.clamp(d.get_int("cropLeft").to_i32(), 0, 100000).to_u32() }
+    if d.has("cropTop") { out.crop.top = std.num.clamp(d.get_int("cropTop").to_i32(), 0, 100000).to_u32() }
+    if d.has("cropRight") { out.crop.right = std.num.clamp(d.get_int("cropRight").to_i32(), 0, 100000).to_u32() }
+    if d.has("cropBottom") { out.crop.bottom = std.num.clamp(d.get_int("cropBottom").to_i32(), 0, 100000).to_u32() }
+    if d.has("blendMode") { out.blend_type = obs_blend_from_name(d.get_string("blendMode")) }
+    out
+}
+
+priv fn req_scene(ctx: ObsContext, d: Data) -> Option<u64> {
+    if d.has("sceneName") {
+        let name = d.get_string("sceneName")
+        if name.len() > 0 { return ctx.find_scene_by_name(name) }
+    }
+    .None
+}
+
+priv fn req_source(ctx: ObsContext, d: Data, key: str) -> Option<u64> {
+    if d.has(key) {
+        let name = d.get_string(key)
+        if name.len() > 0 { return ctx.find_source_by_name(name) }
+    }
+    .None
+}
+
+priv fn req_item(ctx: ObsContext, scene_id: u64, item_id: i64) -> Option<SceneItem> {
+    match ctx.get_scene(scene_id) {
+        .Some(sc) => sc.find_item(item_id.to_u64()),
+        .None => .None,
+    }
+}
+
+priv fn req_filter_id(ctx: ObsContext, source_id: u64, filter_name: str) -> Option<u64> {
+    match ctx.get_source(source_id) {
+        .Some(s) => {
+            for f in s.filters {
+                if f.name == filter_name { return .Some(f.id) }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn pad2_u64(v: u64) -> str {
+    if v < 10 { "0${v}" } else { std.text.show(v) }
+}
+
+priv fn pad3_u64(v: u64) -> str {
+    if v < 10 { "00${v}" } else if v < 100 { "0${v}" } else { std.text.show(v) }
+}
+
+priv fn format_timecode(ms: u64) -> str {
+    let total_s = ms / 1000
+    let h = total_s / 3600
+    let m = (total_s % 3600) / 60
+    let s = total_s % 60
+    let milli = ms % 1000
+    "${pad2_u64(h)}:${pad2_u64(m)}:${pad2_u64(s)}.${pad3_u64(milli)}"
+}
+
+priv fn scene_list_json(ctx: ObsContext) -> Data {
+    let d = Data.new()
+    d.set_string("currentProgramSceneName", ctx.source_name(ctx.program_scene_id))
+    d.set_string("currentPreviewSceneName", ctx.source_name(ctx.preview_scene_id))
+    let arr: Vec<DataValue> = Vec.new()
+    let idx: i64 = 0
+    for sc in ctx.scenes {
+        if sc.is_group { continue }
+        let e = Data.new()
+        e.set_string("sceneName", sc.name)
+        e.set_int("sceneIndex", idx)
+        arr.push(.Object(e))
+        idx += 1
+    }
+    d.set_array("scenes", move arr)
+    d
+}
+
+priv fn scene_items_json(ctx: ObsContext, scene_id: u64) -> Data {
+    let d = Data.new()
+    let arr: Vec<DataValue> = Vec.new()
+    match ctx.get_scene(scene_id) {
+        .Some(sc) => {
+            for i in 0..sc.items.len() {
+                let it = sc.items[i]
+                let e = Data.new()
+                e.set_int("sceneItemId", it.id.to_i64())
+                e.set_int("sceneItemIndex", i.to_i64())
+                e.set_bool("sceneItemEnabled", it.visible)
+                e.set_bool("sceneItemLocked", it.locked)
+                e.set_string("sourceName", ctx.source_name(it.source_id))
+                match ctx.get_source(it.source_id) {
+                    .Some(s) => {
+                        e.set_string("sourceType", s.source_type)
+                        e.set_string("inputKind", s.source_type)
+                    },
+                    .None => {},
+                }
+                arr.push(.Object(e))
+            }
+        },
+        .None => {},
+    }
+    d.set_array("sceneItems", move arr)
+    d
+}
+
+priv fn filter_entry_json(s: Source, index: u64) -> Data {
+    let f = s.filters[index]
+    let e = Data.new()
+    e.set_string("filterName", f.name)
+    e.set_string("filterKind", f.filter_type)
+    e.set_int("filterIndex", index.to_i64())
+    e.set_bool("filterEnabled", f.enabled)
+    e.set_obj("filterSettings", f.settings.clone())
+    e
+}
+
+priv fn input_list_json(ctx: ObsContext) -> Data {
+    let d = Data.new()
+    let arr: Vec<DataValue> = Vec.new()
+    for s in ctx.sources {
+        let composite = match s.kind {
+            .Scene { } | .Group { } => true,
+            _ => false,
+        }
+        if composite { continue }
+        let e = Data.new()
+        e.set_string("inputName", s.name)
+        e.set_string("inputKind", s.source_type)
+        e.set_string("unversionedInputKind", s.source_type)
+        arr.push(.Object(e))
+    }
+    d.set_array("inputs", move arr)
+    d
+}
+
+priv fn source_in_program(ctx: ObsContext, source_id: u64) -> bool {
+    source_in_scene(ctx, ctx.program_scene_id, source_id, 0)
+}
+
+priv fn source_in_scene(ctx: ObsContext, scene_id: u64, source_id: u64, depth: u32) -> bool {
+    if depth > 8 { return false }
+    if scene_id == source_id { return true }
+    match ctx.get_scene(scene_id) {
+        .Some(sc) => {
+            for it in sc.items {
+                if it.source_id == source_id { return true }
+                let composite = match ctx.get_source(it.source_id) {
+                    .Some(s) => match s.kind {
+                        .Scene { } | .Group { } => true,
+                        _ => false,
+                    },
+                    .None => false,
+                }
+                if composite && source_in_scene(ctx, it.source_id, source_id, depth + 1) { return true }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn ws_set_source_items_visible(mut ctx: ObsContext, source_id: u64, visible: bool) {
+    let targets: Vec<(u64, u64)> = Vec.new()
+    for sc in ctx.scenes {
+        for it in sc.items {
+            if it.source_id == source_id { targets.push((sc.id, it.id)) }
+        }
+    }
+    for t in targets {
+        let _ = ctx.set_item_visible(t.0, t.1, visible)
+    }
+}
+
+priv fn ws_execute_hotkey(mut ctx: ObsContext, name: str, target_id: u64) {
+    if name == HK_START_STREAMING {
+        if !ctx.streaming { ctx.mark_streaming(true) }
+    } else if name == HK_STOP_STREAMING {
+        if ctx.streaming { ctx.mark_streaming(false) }
+    } else if name == HK_START_RECORDING {
+        if !ctx.recording { let _ = ctx.start_recording_output() }
+    } else if name == HK_STOP_RECORDING {
+        if ctx.recording { let _ = ctx.stop_recording_output() }
+    } else if name == HK_TOGGLE_STUDIO_MODE {
+        ctx.set_studio_mode(!ctx.studio_mode)
+    } else if name == HK_STUDIO_TRANSITION {
+        if ctx.studio_mode { let _ = ctx.trigger_studio_transition() }
+    } else if name == HK_MUTE {
+        let _ = ctx.set_source_mute(target_id, true)
+    } else if name == HK_UNMUTE {
+        let _ = ctx.set_source_mute(target_id, false)
+    } else if name == HK_PUSH_TO_MUTE || name == HK_PUSH_TO_TALK {
+        let _ = ctx.set_source_mute(target_id, true)
+    } else if name == HK_SHOW_SCENE_ITEM {
+        ws_set_source_items_visible(mut ctx, target_id, true)
+    } else if name == HK_HIDE_SCENE_ITEM {
+        ws_set_source_items_visible(mut ctx, target_id, false)
+    }
+}
+
+/// Handle one OBS WebSocket v5 request against the context.
+pub fn ws_dispatch_request(mut ctx: ObsContext, request_type: str, request_data: Data) -> WsResult {
+    let d = request_data
+    match request_type {
+        "GetVersion" => {
+            let r = Data.new()
+            r.set_string("obsVersion", "33.0.1")
+            r.set_string("obsWebSocketVersion", WS_PROTOCOL_VERSION)
+            r.set_int("rpcVersion", WS_RPC_VERSION)
+            r.set_string("platform", "windows")
+            r.set_string("platformDescription", "BloodOBS ${ctx.version}")
+            r.set_array("availableRequests", move {
+                let v: Vec<DataValue> = Vec.new()
+                v.push(.Str("GetVersion"))
+                v
+            })
+            ws_ok(r)
+        },
+        "GetStats" => {
+            let r = Data.new()
+            r.set_double("activeFps", fps_value(ctx.video.fps_num, ctx.video.fps_den).to_f64())
+            r.set_double("averageFrameRenderTime", 0.0)
+            r.set_double("cpuUsage", 0.0)
+            r.set_double("memoryUsage", 0.0)
+            r.set_int("outputSkippedFrames", 0)
+            r.set_int("outputTotalFrames", ctx.tick.to_i64())
+            r.set_int("renderSkippedFrames", 0)
+            r.set_int("renderTotalFrames", ctx.tick.to_i64())
+            r.set_int("webSocketSessionIncomingMessages", 0)
+            r.set_int("webSocketSessionOutgoingMessages", 0)
+            ws_ok(r)
+        },
+        "GetHotkeyList" => {
+            let r = Data.new()
+            let arr: Vec<DataValue> = Vec.new()
+            for b in ctx.hotkeys.bindings { arr.push(.Str(b.name.clone())) }
+            r.set_array("hotkeys", move arr)
+            ws_ok(r)
+        },
+        "TriggerHotkeyByName" => {
+            let name = d.get_string("hotkeyName")
+            match ctx.hotkeys.find_by_name(name, 0) {
+                .Some(id) => {
+                    let _ = ctx.hotkeys.trigger(id);
+                    let target = match ctx.hotkeys.find_index(id) {
+                        .Some(i) => ctx.hotkeys.bindings[i].target_id,
+                        .None => 0,
+                    }
+                    ws_execute_hotkey(mut ctx, name, target)
+                    ctx.signals.emit_string(SIGNAL_HOTKEY_TRIGGERED, 0, "hotkey", name)
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Hotkey does not exist: ${name}"),
+            }
+        },
+        "TriggerHotkeyByKeySequence" => {
+            let key_id = d.get_string("keyId")
+            let key = obs_key_to_name(key_id)
+            let km = d.get_obj("keyModifiers")
+            let mods: u32 = 0
+            if km.get_bool("control") { mods |= MOD_CTRL }
+            if km.get_bool("alt") { mods |= MOD_ALT }
+            if km.get_bool("shift") { mods |= MOD_SHIFT }
+            if km.get_bool("command") { mods |= MOD_CMD }
+            let ids = ctx.hotkeys.press(key, mods)
+            for id in ids {
+                match ctx.hotkeys.find_index(id) {
+                    .Some(i) => {
+                        let hname = ctx.hotkeys.bindings[i].name.clone()
+                        let target = ctx.hotkeys.bindings[i].target_id
+                        ws_execute_hotkey(mut ctx, hname, target)
+                        ctx.signals.emit_string(SIGNAL_HOTKEY_TRIGGERED, 0, "hotkey", hname)
+                    },
+                    .None => {},
+                }
+            }
+            ws_ok(Data.new())
+        },
+        "GetVideoSettings" => {
+            let r = Data.new()
+            r.set_int("baseWidth", ctx.video.base_width.to_i64())
+            r.set_int("baseHeight", ctx.video.base_height.to_i64())
+            r.set_int("outputWidth", ctx.video.output_width.to_i64())
+            r.set_int("outputHeight", ctx.video.output_height.to_i64())
+            r.set_int("fpsNumerator", ctx.video.fps_num.to_i64())
+            r.set_int("fpsDenominator", ctx.video.fps_den.to_i64())
+            ws_ok(r)
+        },
+        "SetVideoSettings" => {
+            let v = ctx.video
+            if d.has("baseWidth") { v.base_width = std.num.clamp(d.get_int("baseWidth").to_i32(), 1, 16384).to_u32() }
+            if d.has("baseHeight") { v.base_height = std.num.clamp(d.get_int("baseHeight").to_i32(), 1, 16384).to_u32() }
+            if d.has("outputWidth") { v.output_width = std.num.clamp(d.get_int("outputWidth").to_i32(), 1, 16384).to_u32() }
+            if d.has("outputHeight") { v.output_height = std.num.clamp(d.get_int("outputHeight").to_i32(), 1, 16384).to_u32() }
+            if d.has("fpsNumerator") { v.fps_num = std.num.clamp(d.get_int("fpsNumerator").to_i32(), 1, 1000).to_u32() }
+            if d.has("fpsDenominator") { v.fps_den = std.num.clamp(d.get_int("fpsDenominator").to_i32(), 1, 1000).to_u32() }
+            ctx.set_video_settings(v)
+            ws_ok(Data.new())
+        },
+        "GetSceneList" => ws_ok(scene_list_json(ctx)),
+        "GetCurrentProgramScene" => {
+            let r = Data.new()
+            let name = ctx.source_name(ctx.program_scene_id)
+            r.set_string("currentProgramSceneName", name)
+            r.set_string("sceneName", name)
+            r.set_int("sceneIndex", scene_index_of(ctx, ctx.program_scene_id).to_i64())
+            ws_ok(r)
+        },
+        "SetCurrentProgramScene" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let _ = ctx.set_program_scene(sid);
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetCurrentPreviewScene" => {
+            let r = Data.new()
+            let name = ctx.source_name(ctx.preview_scene_id)
+            r.set_string("currentPreviewSceneName", name)
+            r.set_string("sceneName", name)
+            r.set_int("sceneIndex", scene_index_of(ctx, ctx.preview_scene_id).to_i64())
+            ws_ok(r)
+        },
+        "SetCurrentPreviewScene" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let _ = ctx.set_preview_scene(sid);
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "CreateScene" => {
+            let name = d.get_string("sceneName")
+            if name.len() == 0 { return ws_fail(300, "Missing sceneName") }
+            if ctx.find_scene_by_name(name) is .Some(_) { return ws_fail(601, "Scene already exists") }
+            let _ = ctx.add_scene(name);
+            ws_ok(Data.new())
+        },
+        "RemoveScene" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    if ctx.scenes.len() <= 1 { return ws_fail(600, "Cannot remove the last scene") }
+                    let other: u64 = 0
+                    for sc in ctx.scenes {
+                        if sc.id != sid && !sc.is_group { other = sc.id; break }
+                    }
+                    if other == 0 {
+                        for sc in ctx.scenes {
+                            if sc.id != sid { other = sc.id; break }
+                        }
+                    }
+                    if other == 0 { return ws_fail(600, "Cannot remove the last scene") }
+                    let prog_changed = ctx.program_scene_id == sid
+                    let prev_changed = ctx.preview_scene_id == sid
+                    if ctx.transition_active && (ctx.transition_from_scene_id == sid || ctx.pending_program_scene_id == sid) {
+                        ctx.transition_active = false
+                        ctx.transition_mix = 1.0
+                        ctx.pending_program_scene_id = 0
+                        let tid = ctx.active_transition_id
+                        ctx.signals.emit_simple(SIGNAL_TRANSITION_STOP, tid)
+                    }
+                    if prog_changed {
+                        ctx.program_scene_id = other
+                        if !ctx.studio_mode { ctx.preview_scene_id = other }
+                    }
+                    if ctx.preview_scene_id == sid { ctx.preview_scene_id = other }
+                    if ctx.transition_from_scene_id == sid { ctx.transition_from_scene_id = other }
+                    let _ = ctx.remove_source(sid);
+                    if prog_changed {
+                        ctx.signals.emit_int(SIGNAL_PROGRAM_SCENE_CHANGED, other, "scene_id", other.to_i64())
+                    }
+                    if prev_changed {
+                        ctx.signals.emit_int(SIGNAL_PREVIEW_SCENE_CHANGED, other, "scene_id", other.to_i64())
+                    }
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "SetSceneName" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let new_name = d.get_string("newSceneName")
+                    if new_name.len() == 0 { return ws_fail(300, "Missing newSceneName") }
+                    if ctx.find_scene_by_name(new_name) is .Some(_) { return ws_fail(601, "Scene name already exists") }
+                    let _ = ctx.rename_source(sid, new_name);
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetSceneItemList" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => ws_ok(scene_items_json(ctx, sid)),
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetSceneItemId" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let src_name = d.get_string("sourceName")
+                    match ctx.find_source_by_name(src_name) {
+                        .Some(src_id) => {
+                            let item_id = match ctx.get_scene(sid) {
+                                .Some(sc) => sc.find_item_by_source(src_id),
+                                .None => Option<u64>.None,
+                            }
+                            match item_id {
+                                .Some(iid) => {
+                                    let r = Data.new()
+                                    r.set_int("sceneItemId", iid.to_i64())
+                                    ws_ok(r)
+                                },
+                                .None => ws_fail(600, "Scene item not found"),
+                            }
+                        },
+                        .None => ws_fail(600, "Source not found"),
+                    }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetSceneItemIndex" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let iid = d.get_int("sceneItemId").to_u64()
+                    let idx = match ctx.get_scene(sid) {
+                        .Some(sc) => sc.item_index(iid),
+                        .None => Option<u64>.None,
+                    }
+                    match idx {
+                        .Some(i) => {
+                            let r = Data.new()
+                            r.set_int("sceneItemIndex", i.to_i64())
+                            ws_ok(r)
+                        },
+                        .None => ws_fail(600, "Scene item not found"),
+                    }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "SetSceneItemIndex" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let iid = d.get_int("sceneItemId").to_u64()
+                    let idx = std.num.clamp(d.get_int("sceneItemIndex"), 0, 100000).to_u64()
+                    if ctx.set_item_index(sid, iid, idx) { ws_ok(Data.new()) } else { ws_fail(600, "Scene item not found") }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetSceneItemEnabled" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => match req_item(ctx, sid, d.get_int("sceneItemId")) {
+                    .Some(it) => {
+                        let r = Data.new()
+                        r.set_bool("sceneItemEnabled", it.visible)
+                        ws_ok(r)
+                    },
+                    .None => ws_fail(600, "Scene item not found"),
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "SetSceneItemEnabled" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let iid = d.get_int("sceneItemId").to_u64()
+                    let en = d.get_bool("sceneItemEnabled")
+                    if ctx.set_item_visible(sid, iid, en) { ws_ok(Data.new()) } else { ws_fail(600, "Scene item not found") }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetSceneItemLocked" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => match req_item(ctx, sid, d.get_int("sceneItemId")) {
+                    .Some(it) => {
+                        let r = Data.new()
+                        r.set_bool("sceneItemLocked", it.locked)
+                        ws_ok(r)
+                    },
+                    .None => ws_fail(600, "Scene item not found"),
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "SetSceneItemLocked" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let iid = d.get_int("sceneItemId").to_u64()
+                    let locked = d.get_bool("sceneItemLocked")
+                    if ctx.set_item_locked(sid, iid, locked) { ws_ok(Data.new()) } else { ws_fail(600, "Scene item not found") }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetSceneItemBlendMode" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => match req_item(ctx, sid, d.get_int("sceneItemId")) {
+                    .Some(it) => {
+                        let r = Data.new()
+                        r.set_string("sceneItemBlendMode", obs_blend_name(it.blend_type))
+                        ws_ok(r)
+                    },
+                    .None => ws_fail(600, "Scene item not found"),
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "SetSceneItemBlendMode" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let iid = d.get_int("sceneItemId").to_u64()
+                    let b = obs_blend_from_name(d.get_string("sceneItemBlendMode"))
+                    if ctx.set_item_blend_type(sid, iid, b) { ws_ok(Data.new()) } else { ws_fail(600, "Scene item not found") }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetSceneItemTransform" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => match req_item(ctx, sid, d.get_int("sceneItemId")) {
+                    .Some(it) => {
+                        let r = Data.new()
+                        r.set_obj("sceneItemTransform", ws_transform_data(ctx, it))
+                        ws_ok(r)
+                    },
+                    .None => ws_fail(600, "Scene item not found"),
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "SetSceneItemTransform" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => match req_item(ctx, sid, d.get_int("sceneItemId")) {
+                    .Some(it) => {
+                        let td = d.get_obj("sceneItemTransform")
+                        let updated = ws_apply_transform(it, td)
+                        if ctx.set_item_transform(sid, updated.id, updated.transform) && ctx.set_item_crop(sid, updated.id, updated.crop) {
+                            let _ = ctx.set_item_blend_type(sid, updated.id, updated.blend_type);
+                            ws_ok(Data.new())
+                        } else {
+                            ws_fail(600, "Scene item not found")
+                        }
+                    },
+                    .None => ws_fail(600, "Scene item not found"),
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "CreateSceneItem" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let src_name = d.get_string("sourceName")
+                    match ctx.find_source_by_name(src_name) {
+                        .Some(src_id) => match ctx.add_scene_item(sid, src_id) {
+                            .Some(iid) => {
+                                if d.has("sceneItemEnabled") && !d.get_bool("sceneItemEnabled") {
+                                    let _ = ctx.set_item_visible(sid, iid, false);
+                                }
+                                let r = Data.new()
+                                r.set_int("sceneItemId", iid.to_i64())
+                                ws_ok(r)
+                            },
+                            .None => ws_fail(600, "Could not create scene item"),
+                        },
+                        .None => ws_fail(600, "Source not found"),
+                    }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "RemoveSceneItem" => {
+            match req_scene(ctx, d) {
+                .Some(sid) => {
+                    let iid = d.get_int("sceneItemId").to_u64()
+                    if ctx.remove_scene_item(sid, iid) { ws_ok(Data.new()) } else { ws_fail(600, "Scene item not found") }
+                },
+                .None => ws_fail(600, "Scene not found"),
+            }
+        },
+        "GetInputList" => ws_ok(input_list_json(ctx)),
+        "GetInputKindList" => {
+            let r = Data.new()
+            let arr: Vec<DataValue> = Vec.new()
+            for info in source_type_infos() {
+                if info.id == "scene" || info.id == "group" { continue }
+                arr.push(.Str(info.id.clone()))
+            }
+            r.set_array("inputKinds", move arr)
+            ws_ok(r)
+        },
+        "GetInputSettings" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    match ctx.get_source(sid) {
+                        .Some(s) => {
+                            r.set_obj("inputSettings", s.settings.clone())
+                            r.set_string("inputKind", s.source_type)
+                        },
+                        .None => {},
+                    }
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "SetInputSettings" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let new_settings = d.get_obj("inputSettings")
+                    let overlay = d.get_bool_or("overlay", true)
+                    let merged = if overlay {
+                        match ctx.get_source(sid) {
+                            .Some(s) => s.settings.with(new_settings),
+                            .None => new_settings.clone(),
+                        }
+                    } else {
+                        new_settings.clone()
+                    }
+                    if ctx.update_source_settings(sid, merged) { ws_ok(Data.new()) } else { ws_fail(600, "Input not found") }
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "SetInputName" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let new_name = d.get_string("newInputName")
+                    if new_name.len() == 0 { return ws_fail(300, "Missing newInputName") }
+                    if ctx.find_source_by_name(new_name) is .Some(_) { return ws_fail(601, "Input name already exists") }
+                    let _ = ctx.rename_source(sid, new_name);
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "GetInputMute" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    match ctx.get_source(sid) {
+                        .Some(s) => r.set_bool("inputMuted", s.muted),
+                        .None => {},
+                    }
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "SetInputMute" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let m = d.get_bool("inputMuted")
+                    if ctx.set_source_mute(sid, m) { ws_ok(Data.new()) } else { ws_fail(600, "Input not found") }
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "ToggleInputMute" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let cur = match ctx.get_source(sid) {
+                        .Some(s) => s.muted,
+                        .None => false,
+                    }
+                    let _ = ctx.set_source_mute(sid, !cur);
+                    let r = Data.new()
+                    r.set_bool("inputMuted", !cur)
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "GetInputVolume" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    match ctx.get_source(sid) {
+                        .Some(s) => {
+                            r.set_double("inputVolumeMul", db_to_mul(s.volume_db).to_f64())
+                            r.set_double("inputVolumeDb", s.volume_db.to_f64())
+                        },
+                        .None => {},
+                    }
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "SetInputVolume" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let db: f32 = 0.0
+                    if d.has("inputVolumeMul") {
+                        db = mul_to_db(d.get_double("inputVolumeMul").to_f32())
+                    } else if d.has("inputVolumeDb") {
+                        db = d.get_double("inputVolumeDb").to_f32()
+                    } else {
+                        return ws_fail(300, "Missing inputVolumeMul or inputVolumeDb")
+                    }
+                    if ctx.set_source_volume_db(sid, db) { ws_ok(Data.new()) } else { ws_fail(600, "Input not found") }
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "GetInputAudioBalance" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    match ctx.get_source(sid) {
+                        .Some(s) => r.set_double("inputAudioBalance", s.balance.to_f64()),
+                        .None => {},
+                    }
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "SetInputAudioBalance" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let b = d.get_double("inputAudioBalance").to_f32()
+                    if ctx.set_source_balance(sid, b) { ws_ok(Data.new()) } else { ws_fail(600, "Input not found") }
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "GetInputAudioSyncOffset" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    match ctx.get_source(sid) {
+                        .Some(s) => r.set_int("inputAudioSyncOffset", s.sync_offset_ms),
+                        .None => {},
+                    }
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "SetInputAudioSyncOffset" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let ms = d.get_int("inputAudioSyncOffset")
+                    if ctx.set_source_sync_offset(sid, ms) { ws_ok(Data.new()) } else { ws_fail(600, "Input not found") }
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "GetInputAudioMonitorType" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    match ctx.get_source(sid) {
+                        .Some(s) => r.set_string("monitorType", monitor_type_obs_name(s.monitor_type)),
+                        .None => {},
+                    }
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "SetInputAudioMonitorType" => {
+            match req_source(ctx, d, "inputName") {
+                .Some(sid) => {
+                    let mt = monitor_type_from_obs_name(d.get_string("monitorType"))
+                    match ctx.source_index(sid) {
+                        .Some(i) => {
+                            ctx.sources[i].set_monitor_type(mt);
+                            ws_ok(Data.new())
+                        },
+                        .None => ws_fail(600, "Input not found"),
+                    }
+                },
+                .None => ws_fail(600, "Input not found"),
+            }
+        },
+        "GetSourceActive" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    let in_prog = source_in_program(ctx, sid)
+                    r.set_bool("videoActive", in_prog)
+                    r.set_bool("videoShowing", in_prog)
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "GetSourceScreenshot" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let tick = ctx.tick
+                    let frame = render_source_by_id(mut ctx, sid, tick, 16.6667, 0)
+                    if frame.is_empty() { return ws_fail(603, "Source has no video") }
+                    let want_w: u32 = 0
+                    let want_h: u32 = 0
+                    if d.has("imageWidth") { want_w = std.num.clamp(d.get_int("imageWidth").to_i32(), 0, 16384).to_u32() }
+                    if d.has("imageHeight") { want_h = std.num.clamp(d.get_int("imageHeight").to_i32(), 0, 16384).to_u32() }
+                    if want_w == 0 && want_h > 0 {
+                        want_w = ((frame.width.to_f32() * want_h.to_f32()) / frame.height.to_f32()).round().to_u32()
+                    } else if want_h == 0 && want_w > 0 {
+                        want_h = ((frame.height.to_f32() * want_w.to_f32()) / frame.width.to_f32()).round().to_u32()
+                    }
+                    let out = if want_w > 0 && want_h > 0 && (want_w != frame.width || want_h != frame.height) {
+                        frame.scale(want_w, want_h, .Bilinear)
+                    } else {
+                        frame.clone()
+                    }
+                    let png = encode_png_frame(out)
+                    let b64 = std.enc.base64_str(png, .Standard)
+                    let r = Data.new()
+                    r.set_string("imageData", "data:image/png;base64,${b64}")
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "GetSourceFilterList" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let r = Data.new()
+                    let arr: Vec<DataValue> = Vec.new()
+                    match ctx.get_source(sid) {
+                        .Some(s) => {
+                            for i in 0..s.filters.len() {
+                                arr.push(.Object(filter_entry_json(s, i)))
+                            }
+                        },
+                        .None => {},
+                    }
+                    r.set_array("filters", move arr)
+                    ws_ok(r)
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "GetSourceFilter" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let fname = d.get_string("filterName")
+                    match req_filter_id(ctx, sid, fname) {
+                        .Some(fid) => {
+                            let r = Data.new()
+                            match ctx.get_source(sid) {
+                                .Some(s) => match s.find_filter_index(fid) {
+                                    .Some(fi) => {
+                                        let e = filter_entry_json(s, fi)
+                                        r.set_bool("filterEnabled", e.get_bool("filterEnabled"))
+                                        r.set_int("filterIndex", e.get_int("filterIndex"))
+                                        r.set_string("filterKind", e.get_string("filterKind"))
+                                        r.set_obj("filterSettings", e.get_obj("filterSettings"))
+                                    },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                            ws_ok(r)
+                        },
+                        .None => ws_fail(600, "Filter not found"),
+                    }
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "CreateSourceFilter" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let fname = d.get_string("filterName")
+                    let fkind = d.get_string("filterKind")
+                    if fname.len() == 0 { return ws_fail(300, "Missing filterName") }
+                    if ctx.get_source(sid) is .Some(s) {
+                        for f in s.filters {
+                            if f.name == fname { return ws_fail(601, "Filter already exists") }
+                        }
+                    }
+                    let fsettings = d.get_obj("filterSettings")
+                    match ctx.add_source_filter(sid, fkind, fname, fsettings) {
+                        .Some(_) => ws_ok(Data.new()),
+                        .None => ws_fail(600, "Source not found"),
+                    }
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "RemoveSourceFilter" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let fname = d.get_string("filterName")
+                    match req_filter_id(ctx, sid, fname) {
+                        .Some(fid) => {
+                            if ctx.remove_source_filter(sid, fid) { ws_ok(Data.new()) } else { ws_fail(600, "Filter not found") }
+                        },
+                        .None => ws_fail(600, "Filter not found"),
+                    }
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "SetSourceFilterEnabled" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let fname = d.get_string("filterName")
+                    let en = d.get_bool("filterEnabled")
+                    match req_filter_id(ctx, sid, fname) {
+                        .Some(fid) => {
+                            if ctx.set_filter_enabled(sid, fid, en) { ws_ok(Data.new()) } else { ws_fail(600, "Filter not found") }
+                        },
+                        .None => ws_fail(600, "Filter not found"),
+                    }
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "SetSourceFilterSettings" => {
+            match req_source(ctx, d, "sourceName") {
+                .Some(sid) => {
+                    let fname = d.get_string("filterName")
+                    let new_settings = d.get_obj("filterSettings")
+                    let overlay = d.get_bool_or("overlay", true)
+                    match req_filter_id(ctx, sid, fname) {
+                        .Some(fid) => {
+                            let merged = if overlay {
+                                match ctx.get_source(sid) {
+                                    .Some(s) => match s.get_filter(fid) {
+                                        .Some(f) => f.settings.with(new_settings),
+                                        .None => new_settings.clone(),
+                                    },
+                                    .None => new_settings.clone(),
+                                }
+                            } else {
+                                new_settings.clone()
+                            }
+                            if ctx.update_filter_settings(sid, fid, merged) { ws_ok(Data.new()) } else { ws_fail(600, "Filter not found") }
+                        },
+                        .None => ws_fail(600, "Filter not found"),
+                    }
+                },
+                .None => ws_fail(600, "Source not found"),
+            }
+        },
+        "GetTransitionKindList" => {
+            let r = Data.new()
+            let arr: Vec<DataValue> = Vec.new()
+            for info in transition_type_infos() { arr.push(.Str(info.id.clone())) }
+            r.set_array("transitionKinds", move arr)
+            ws_ok(r)
+        },
+        "GetSceneTransitionList" => {
+            let r = Data.new()
+            let cur = match ctx.get_transition(ctx.active_transition_id) {
+                .Some(t) => t,
+                .None => make_transition(0, "", "cut_transition", Data.new()),
+            }
+            r.set_string("currentSceneTransitionName", cur.name)
+            r.set_string("currentSceneTransitionKind", cur.transition_type)
+            let arr: Vec<DataValue> = Vec.new()
+            for t in ctx.transitions {
+                let e = Data.new()
+                e.set_string("transitionName", t.name)
+                e.set_string("transitionKind", t.transition_type)
+                e.set_bool("transitionFixed", true)
+                e.set_bool("transitionConfigurable", t.kind != .Cut)
+                e.set_int("transitionIndex", arr.len().to_i64())
+                arr.push(.Object(e))
+            }
+            r.set_array("transitions", move arr)
+            ws_ok(r)
+        },
+        "GetCurrentSceneTransition" => {
+            let r = Data.new()
+            match ctx.get_transition(ctx.active_transition_id) {
+                .Some(t) => {
+                    r.set_string("transitionName", t.name)
+                    r.set_string("transitionKind", t.transition_type)
+                    r.set_bool("transitionFixed", true)
+                    r.set_int("transitionDuration", t.duration().to_i64())
+                    r.set_bool("transitionConfigurable", t.kind != .Cut)
+                    r.set_bool("transitionSettings", false)
+                    let s = Data.new()
+                    s.set_obj("settings", t.settings.clone())
+                    let _ = s
+                },
+                .None => {},
+            }
+            ws_ok(r)
+        },
+        "SetCurrentSceneTransition" => {
+            let name = d.get_string("transitionName")
+            match ctx.find_transition_by_name(name) {
+                .Some(tid) => {
+                    let _ = ctx.set_active_transition(tid);
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Transition not found"),
+            }
+        },
+        "SetCurrentSceneTransitionDuration" => {
+            let dur = std.num.clamp(d.get_int("transitionDuration"), 1, 3600000)
+            match ctx.transition_index(ctx.active_transition_id) {
+                .Some(ti) => {
+                    ctx.transitions[ti].duration_ms = dur.to_u32();
+                    let cur = ctx.transitions[ti].settings.clone()
+                    cur.set_int("duration", dur);
+                    ctx.transitions[ti].settings = cur;
+                    ws_ok(Data.new())
+                },
+                .None => ws_fail(600, "Transition not found"),
+            }
+        },
+        "GetCurrentSceneTransitionDuration" => {
+            let r = Data.new()
+            match ctx.get_transition(ctx.active_transition_id) {
+                .Some(t) => {
+                    r.set_int("transitionDuration", t.duration().to_i64())
+                    r.set_bool("transitionFixed", true)
+                },
+                .None => {},
+            }
+            ws_ok(r)
+        },
+        "TriggerStudioModeTransition" => {
+            if ctx.trigger_studio_transition() { ws_ok(Data.new()) } else { ws_fail(603, "Studio mode is not enabled") }
+        },
+        "SetTBarPosition" => {
+            let pos = d.get_double("position").to_f32().clamp(0.0, 1.0)
+            let release = d.get_bool_or("release", true)
+            if ctx.studio_mode {
+                if pos <= 0.0 {
+                    ctx.transition_active = false
+                    ctx.transition_mix = 1.0
+                    ctx.pending_program_scene_id = 0
+                } else if pos >= 1.0 {
+                    if release {
+                        let target = ctx.preview_scene_id
+                        ctx.transition_mix = 1.0
+                        ctx.transition_active = false
+                        ctx.program_scene_id = target
+                        ctx.pending_program_scene_id = 0
+                        let p = Data.new()
+                        p.set_int("scene_id", target.to_i64())
+                        ctx.signals.emit(SIGNAL_PROGRAM_SCENE_CHANGED, target, p)
+                    } else {
+                        ctx.transition_from_scene_id = ctx.program_scene_id
+                        ctx.pending_program_scene_id = ctx.preview_scene_id
+                        ctx.transition_active = true
+                        ctx.transition_mix = 1.0
+                    }
+                } else {
+                    if !ctx.transition_active {
+                        ctx.transition_from_scene_id = ctx.program_scene_id
+                        ctx.pending_program_scene_id = ctx.preview_scene_id
+                        ctx.transition_active = true
+                    }
+                    ctx.transition_mix = pos
+                }
+            }
+            ws_ok(Data.new())
+        },
+        "GetStudioModeEnabled" => {
+            let r = Data.new()
+            r.set_bool("studioModeEnabled", ctx.studio_mode)
+            ws_ok(r)
+        },
+        "SetStudioModeEnabled" => {
+            let en = d.get_bool("studioModeEnabled")
+            ctx.set_studio_mode(en);
+            ws_ok(Data.new())
+        },
+        "GetRecordStatus" => {
+            let r = Data.new()
+            r.set_bool("outputActive", ctx.recording)
+            r.set_bool("outputPaused", false)
+            r.set_string("outputTimecode", format_timecode(ctx.recording_ms))
+            r.set_int("outputDuration", ctx.recording_ms.to_i64())
+            r.set_int("outputBytes", ctx.recording_bytes().to_i64())
+            ws_ok(r)
+        },
+        "StartRecord" => {
+            if ctx.recording { return ws_fail(500, "Recording already active") }
+            if ctx.start_recording_output() { ws_ok(Data.new()) } else { ws_fail(500, "Recording already active") }
+        },
+        "StopRecord" => {
+            if !ctx.recording { return ws_fail(500, "Recording not active") }
+            match ctx.stop_recording_output() {
+                .Some(info) => {
+                    let r = Data.new()
+                    r.set_string("outputPath", info.0)
+                    r.set_int("outputDuration", info.1.to_i64())
+                    ws_ok(r)
+                },
+                .None => ws_fail(500, "Recording not active"),
+            }
+        },
+        "ToggleRecord" => {
+            let cur = ctx.recording
+            if cur {
+                let _ = ctx.stop_recording_output()
+            } else {
+                let _ = ctx.start_recording_output()
+            }
+            let r = Data.new()
+            r.set_bool("outputActive", !cur)
+            ws_ok(r)
+        },
+        "GetStreamStatus" => {
+            let r = Data.new()
+            r.set_bool("outputActive", ctx.streaming)
+            r.set_bool("outputReconnecting", false)
+            r.set_string("outputTimecode", format_timecode(ctx.streaming_ms))
+            r.set_int("outputDuration", ctx.streaming_ms.to_i64())
+            r.set_double("outputCongestion", 0.0)
+            r.set_int("outputBytes", 0)
+            r.set_int("outputSkippedFrames", 0)
+            r.set_int("outputTotalFrames", 0)
+            ws_ok(r)
+        },
+        "StartStream" => {
+            if ctx.streaming { return ws_fail(500, "Streaming already active") }
+            ctx.mark_streaming(true);
+            ws_ok(Data.new())
+        },
+        "StopStream" => {
+            if !ctx.streaming { return ws_fail(500, "Streaming not active") }
+            ctx.mark_streaming(false);
+            ws_ok(Data.new())
+        },
+        "ToggleStream" => {
+            let cur = ctx.streaming
+            ctx.mark_streaming(!cur);
+            let r = Data.new()
+            r.set_bool("outputActive", !cur)
+            ws_ok(r)
+        },
+        "GetOutputList" => {
+            let r = Data.new()
+            let arr: Vec<DataValue> = Vec.new()
+            for info in output_type_infos() {
+                let e = Data.new()
+                e.set_string("outputName", info.id)
+                e.set_string("outputKind", info.id)
+                e.set_bool("outputActive", false)
+                arr.push(.Object(e))
+            }
+            let rec = Data.new()
+            rec.set_string("outputName", "ffmpeg_muxer")
+            rec.set_string("outputKind", "ffmpeg_muxer")
+            rec.set_bool("outputActive", ctx.recording)
+            arr.push(.Object(rec))
+            let strm = Data.new()
+            strm.set_string("outputName", "rtmp_output")
+            strm.set_string("outputKind", "rtmp_output")
+            strm.set_bool("outputActive", ctx.streaming)
+            arr.push(.Object(strm))
+            r.set_array("outputs", move arr)
+            ws_ok(r)
+        },
+        "GetOutputStatus" => {
+            let name = d.get_string("outputName")
+            let active = if name == "ffmpeg_muxer" || name == "ffmpeg_output" { ctx.recording }
+                else if name == "rtmp_output" { ctx.streaming }
+                else { false }
+            let dur = if name == "ffmpeg_muxer" { ctx.recording_ms } else if name == "rtmp_output" { ctx.streaming_ms } else { 0 }
+            let r = Data.new()
+            r.set_bool("outputActive", active)
+            r.set_bool("outputReconnecting", false)
+            r.set_string("outputTimecode", format_timecode(dur))
+            r.set_int("outputDuration", dur.to_i64())
+            r.set_double("outputCongestion", 0.0)
+            r.set_int("outputBytes", 0)
+            r.set_int("outputSkippedFrames", 0)
+            r.set_int("outputTotalFrames", 0)
+            ws_ok(r)
+        },
+        "GetProfileList" => {
+            let r = Data.new()
+            r.set_string("currentProfileName", ctx.profile_name)
+            let arr: Vec<DataValue> = Vec.new()
+            arr.push(.Str(ctx.profile_name.clone()))
+            r.set_array("profiles", move arr)
+            ws_ok(r)
+        },
+        "GetSceneCollectionList" => {
+            let r = Data.new()
+            r.set_string("currentSceneCollectionName", ctx.collection_name)
+            let arr: Vec<DataValue> = Vec.new()
+            arr.push(.Str(ctx.collection_name.clone()))
+            r.set_array("sceneCollections", move arr)
+            ws_ok(r)
+        },
+        "GetSpecialInputs" => {
+            let r = Data.new()
+            r.set_null("desktop1")
+            r.set_null("desktop2")
+            r.set_null("mic1")
+            r.set_null("mic2")
+            r.set_null("mic3")
+            r.set_null("line1")
+            ws_ok(r)
+        },
+        _ => ws_fail(204, "Unknown request type: ${request_type}"),
+    }
+}
+
+priv fn scene_index_of(ctx: ObsContext, scene_id: u64) -> u64 {
+    let idx: u64 = 0
+    for sc in ctx.scenes {
+        if sc.is_group { continue }
+        if sc.id == scene_id { return idx }
+        idx += 1
+    }
+    0
+}
+
+priv fn monitor_type_obs_name(m: MonitorType) -> str {
+    match m {
+        .None => "OBS_MONITORING_TYPE_NONE",
+        .MonitorOnly => "OBS_MONITORING_TYPE_MONITOR_ONLY",
+        .MonitorAndOutput => "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT",
+    }
+}
+
+priv fn monitor_type_from_obs_name(name: str) -> MonitorType {
+    match name {
+        "OBS_MONITORING_TYPE_MONITOR_ONLY" => .MonitorOnly,
+        "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT" => .MonitorAndOutput,
+        _ => .None,
+    }
+}
+
+/// Translate an OBS key id (e.g. "OBS_KEY_F9") into our key name ("F9").
+pub fn obs_key_to_name(key_id: str) -> str {
+    let k = key_id.trim()
+    if k.starts_with("OBS_KEY_") {
+        let rest = k[8..k.len()]
+        if rest == "RETURN" { return "Enter" }
+        if rest == "ESCAPE" { return "Escape" }
+        if rest == "SPACE" { return "Space" }
+        if rest == "TAB" { return "Tab" }
+        if rest == "BACKSPACE" { return "Backspace" }
+        if rest == "DELETE" { return "Delete" }
+        if rest == "HOME" { return "Home" }
+        if rest == "END" { return "End" }
+        if rest == "PAGEUP" { return "PageUp" }
+        if rest == "PAGEDOWN" { return "PageDown" }
+        if rest == "UP" { return "Up" }
+        if rest == "DOWN" { return "Down" }
+        if rest == "LEFT" { return "Left" }
+        if rest == "RIGHT" { return "Right" }
+        return rest.clone()
+    }
+    k.clone()
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket server over std.sys.Net
+// ---------------------------------------------------------------------------
+
+pub struct WsServer {
+    pub port: u16 = 4455
+    pub password: str = ""
+    pub connections: u64 = 0
+    pub messages: u64 = 0
+}
+
+pub fn WsServer.new(port: u16, password: str) -> WsServer {
+    WsServer { port, password: password.clone() }
+}
+
+priv fn ws_random_token(n: u64) -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(n) catch {
+        std.os.Errno { .. } => return "bloodobsdeterministictoken",
+    }
+    std.enc.base64_str(b, .StandardNoPad)
+}
+
+priv fn ws_frame_ms(ctx: ObsContext) -> f32 {
+    let num = if ctx.video.fps_num > 0 { ctx.video.fps_num } else { 30 }
+    let den = if ctx.video.fps_den > 0 { ctx.video.fps_den } else { 1 }
+    let ms = 1000.0 * den.to_f32() / num.to_f32()
+    if ms < 1.0 { 1.0 } else { ms }
+}
+
+priv fn ws_tick(mut ctx: ObsContext, dt_ms: f32) needs { std.sys.Fs } {
+    if ctx.recording {
+        let rec = std.mem.take(mut ctx.rec_output)
+        match rec {
+            .Some(r) => {
+                let _ = r.push_context(mut ctx, dt_ms)
+                ctx.rec_output = .Some(r)
+            },
+            .None => {},
+        }
+    }
+    ctx.advance(dt_ms)
+}
+
+priv fn ws_flush_recording(mut ctx: ObsContext) needs { std.sys.Fs } {
+    if ctx.rec_pending_finalize is .Some(_) {
+        let _ = ctx.flush_recording()
+    }
+}
+
+priv fn ws_ensure_recording_frame(mut ctx: ObsContext, dt_ms: f32) needs { std.sys.Fs } {
+    if ctx.recording && ctx.recording_frames() == 0 {
+        ws_tick(mut ctx, dt_ms)
+    }
+}
+
+priv fn ws_finalize_recording(mut ctx: ObsContext) needs { std.sys.Fs } {
+    if ctx.recording {
+        let _ = ctx.stop_recording_output()
+    }
+    ws_flush_recording(mut ctx)
+}
+
+priv fn ws_exit(mut ctx: ObsContext, code: u64) -> u64 needs { std.sys.Fs } {
+    ws_finalize_recording(mut ctx)
+    code
+}
+
+/// Handle one accepted WebSocket connection: HTTP upgrade, Hello, then up to
+/// `max_messages` incoming protocol messages (0 = until close/EOF).
+/// While connected the context is ticked in real time (transitions, recording).
+/// Returns the number of messages processed.
+pub fn ws_handle_connection(mut ctx: ObsContext, fd: std.os.Fd, password: str, max_messages: u64) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let req_end: i64 = -1
+    while buf.len() < 65536 {
+        let got = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
+        if got == 0 { return 0 }
+        let view = buf.view_of()
+        for i in 0..view.len() {
+            if i + 3 < view.len() && view[i] == '\r' && view[i + 1] == '\n' && view[i + 2] == '\r' && view[i + 3] == '\n' {
+                req_end = (i + 4).to_i64()
+                break
+            }
+        }
+        if req_end >= 0 { break }
+    }
+    if req_end < 0 { return 0 }
+    let request = std.text.from_utf8_slice(buf.view_of()[0..req_end.to_u64()]) catch { std.Malformed { .. } => return ws_exit(mut ctx, 0) }
+    let response = match ws_upgrade_response(request) {
+        .Some(r) => r,
+        .None => {
+            let bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+            std.sys.Net.send(fd, std.bytes.of_str(bad)) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
+            return ws_exit(mut ctx, 0)
+        },
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(response)) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
+    let salt = ws_random_token(16)
+    let challenge = ws_random_token(32)
+    let s = ws_make_session(password, salt, challenge)
+    let hello = ws_hello_json(s)
+    let hello_frame = ws_encode_frame(1, std.bytes.of_str(hello), false, [0, 0, 0, 0])
+    std.sys.Net.send(fd, hello_frame) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, 0) }
+    // Bytes remaining after the HTTP request belong to the WebSocket stream.
+    let pending = Vec.new()
+    let pv = buf.view_of()
+    for i in req_end.to_u64()..pv.len() { pending.push(pv[i]) }
+    let processed: u64 = 0
+    let _frag_opcode: u8 = 0
+    let frag_payload = Vec.new()
+    let frame_ms = ws_frame_ms(ctx)
+    let nonblocking = true
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => { nonblocking = false },
+    }
+    let last_ns = std.sys.Clock.now()
+    let acc_ms: f32 = 0.0
+    while max_messages == 0 || processed < max_messages {
+        let got_bytes = false
+        let more = std.bytes.Bytes.new()
+        if nonblocking {
+            let would_block = false
+            let closed = false
+            let n = std.sys.Net.recv_upto(fd, mut more, 8192) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind == .WouldBlock { would_block = true } else { closed = true }
+                    0u64
+                },
+            }
+            if closed { break }
+            if !would_block {
+                if n == 0 { break }
+                let mv = more.view_of()
+                for i in 0..mv.len() { pending.push(mv[i]) }
+                got_bytes = true
+            }
+        } else {
+            let n = std.sys.Net.recv_upto(fd, mut more, 8192) catch { std.sys.IoError { .. } => break }
+            if n == 0 { break }
+            let mv = more.view_of()
+            for i in 0..mv.len() { pending.push(mv[i]) }
+            got_bytes = true
+        }
+        let data = std.mem.take(mut pending)
+        while true {
+            match ws_decode_frame(data) {
+                .Some(dec) => {
+                    let frame = dec.0
+                    let used = dec.1
+                    let rest = Vec.new()
+                    for i in used..data.len() { rest.push(data[i]) }
+                    data = rest
+                    if frame.opcode == 8 {
+                        ws_flush_recording(mut ctx)
+                        let close = ws_close_frame(1000, "Normal closure")
+                        std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                        return ws_exit(mut ctx, processed)
+                    } else if frame.opcode == 9 {
+                        let pong = ws_encode_frame(10, frame.payload, false, [0, 0, 0, 0])
+                        std.sys.Net.send(fd, pong) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                        continue
+                    } else if frame.opcode == 10 {
+                        continue
+                    } else if frame.opcode == 0 {
+                        for i in 0..frame.payload.len() { frag_payload.push(frame.payload[i]) }
+                        if frame.fin {
+                            let text = std.text.from_utf8(frag_payload) catch { std.Malformed { .. } => return ws_exit(mut ctx, processed) }
+                            ws_ensure_recording_frame(mut ctx, frame_ms)
+                            let replies = ws_handle_message(mut ctx, mut s, text)
+                            ctx.ensure_recording_path_unique()
+                            ctx.prepare_dirty_sources()
+                            ws_flush_recording(mut ctx)
+                            frag_payload.clear()
+                            _frag_opcode = 0
+                            processed += 1
+                            if s.auth_failed {
+                                let close = ws_close_frame(4009, "Authentication failed")
+                                std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                                return ws_exit(mut ctx, processed)
+                            }
+                            for reply in replies {
+                                let rf = ws_encode_frame(1, std.bytes.of_str(reply), false, [0, 0, 0, 0])
+                                std.sys.Net.send(fd, rf) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                            }
+                        }
+                    } else {
+                        if frame.fin {
+                            let text = std.text.from_utf8(frame.payload) catch { std.Malformed { .. } => return ws_exit(mut ctx, processed) }
+                            ws_ensure_recording_frame(mut ctx, frame_ms)
+                            let replies = ws_handle_message(mut ctx, mut s, text)
+                            ctx.ensure_recording_path_unique()
+                            ctx.prepare_dirty_sources()
+                            ws_flush_recording(mut ctx)
+                            processed += 1
+                            if s.auth_failed {
+                                let close = ws_close_frame(4009, "Authentication failed")
+                                std.sys.Net.send(fd, close) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                                return ws_exit(mut ctx, processed)
+                            }
+                            for reply in replies {
+                                let rf = ws_encode_frame(1, std.bytes.of_str(reply), false, [0, 0, 0, 0])
+                                std.sys.Net.send(fd, rf) catch { std.sys.IoError { .. } => return ws_exit(mut ctx, processed) }
+                            }
+                        } else {
+                            _frag_opcode = frame.opcode
+                            frag_payload = frame.payload.clone()
+                        }
+                    }
+                },
+                .None => break,
+            }
+        }
+        pending = data
+        if max_messages != 0 && processed >= max_messages { break }
+        let now = std.sys.Clock.now()
+        let elapsed_ns = now - last_ns
+        last_ns = now
+        acc_ms += (elapsed_ns.to_f64() / 1000000.0).to_f32()
+        if acc_ms >= frame_ms {
+            acc_ms = 0.0
+            ws_tick(mut ctx, frame_ms)
+            ws_flush_recording(mut ctx)
+        }
+        if !got_bytes {
+            let wait_ms = (frame_ms - acc_ms).round().to_i64()
+            if wait_ms < 1 {
+                std.sys.Clock.sleep(std.time.millis(1))
+            } else if wait_ms > 50 {
+                std.sys.Clock.sleep(std.time.millis(50))
+            } else {
+                std.sys.Clock.sleep(std.time.millis(wait_ms))
+            }
+        }
+    }
+    ws_finalize_recording(mut ctx)
+    processed
+}
+/// Listen on `port` (0 = ephemeral) and handle up to `max_connections`
+/// connections; returns the bound port. Used by `bloodobs serve`.
+pub fn ws_serve(mut ctx: ObsContext, port: u16, password: str, max_connections: u64) -> u16 needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]),
+        port,
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 }) catch { std.sys.IoError { .. } => return 0 }
+    let bound = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0 }
+    let n: u64 = 0
+    while max_connections == 0 || n < max_connections {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        let _ = ws_handle_connection(mut ctx, fd, password, 0)
+        std.sys.Net.close_quiet(move fd)
+        n += 1
+    }
+    std.sys.Net.close_quiet(move listener)
+    bound
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "websocket handshake keys and auth" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert ws_auth_string("supersecret", "saltsalt", "challenge123") == "fEtA2ENrQ6mVHggD20xncSqjyUP2yKBdl8WZNSS9f5Q="
+    let req = "GET / HTTP/1.1\r\nHost: localhost:4455\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert ws_is_upgrade_request(req)
+    assert ws_header(req, "sec-websocket-key") == .Some("dGhlIHNhbXBsZSBub25jZQ==")
+    let resp = ws_upgrade_response(req) ?? ""
+    assert resp.starts_with("HTTP/1.1 101 Switching Protocols")
+    assert std.text.contains(resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert ws_upgrade_response("GET / HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+}
+
+test "websocket frame encoding and decoding" {
+    let small = ws_encode_frame(1, std.bytes.of_str("hello"), false, [0, 0, 0, 0])
+    assert small.len() == 7 && small[0] == 0x81 && small[1] == 5
+    let dec = ws_decode_frame(small) ?? (WsFrame {}, 0)
+    assert dec.1 == 7 && dec.0.opcode == 1 && dec.0.fin && dec.0.payload.len() == 5
+    assert (std.text.from_utf8(dec.0.payload) ?? "") == "hello"
+    // Masked client frame.
+    let masked = ws_encode_frame(1, std.bytes.of_str("ping"), true, [1, 2, 3, 4])
+    assert (masked[1] & 0x80) != 0 && masked[1] == 0x84
+    let dec2 = ws_decode_frame(masked) ?? (WsFrame {}, 0)
+    assert (std.text.from_utf8(dec2.0.payload) ?? "") == "ping"
+    // 16-bit and 64-bit length forms.
+    let big = Vec.filled<u8>(300, 7)
+    let f300 = ws_encode_frame(2, big, false, [0, 0, 0, 0])
+    assert f300[1] == 126 && f300.len() == 304
+    let d3 = ws_decode_frame(f300) ?? (WsFrame {}, 0)
+    assert d3.0.payload.len() == 300 && d3.0.opcode == 2
+    let huge = Vec.filled<u8>(70000, 3)
+    let f70k = ws_encode_frame(2, huge, false, [0, 0, 0, 0])
+    assert f70k[1] == 127 && f70k.len() == 70010
+    // Incomplete buffer returns None.
+    assert ws_decode_frame(small[0..3].to_vec()) is .None
+    let close = ws_close_frame(4009, "Authentication failed")
+    assert close[0] == 0x88 && close[1] == 23
+}
+
+test "websocket hello, identify and auth flow" {
+    let ctx = ObsContext.new()
+    // Without password.
+    let s = ws_make_session("", "salt", "challenge")
+    let hello = Data.from_json(ws_hello_json(s)) catch { obs.JsonError { .. } => Data.new() }
+    assert hello.get_int("op") == 0
+    let hd = hello.get_obj("d")
+    assert hd.get_string("obsWebSocketVersion") == "5.5.0" && hd.get_int("rpcVersion") == 1
+    assert !hd.has("authentication")
+    let replies = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    assert replies.len() == 1 && s.identified
+    let idm = Data.from_json(replies[0]) catch { obs.JsonError { .. } => Data.new() }
+    assert idm.get_int("op") == 2 && idm.get_obj("d").get_int("negotiatedRpcVersion") == 1
+
+    // With password: wrong auth fails, correct auth succeeds.
+    let sp = ws_make_session("supersecret", "saltsalt", "challenge123")
+    let hello_p = Data.from_json(ws_hello_json(sp)) catch { obs.JsonError { .. } => Data.new() }
+    let auth = hello_p.get_obj("d").get_obj("authentication")
+    assert auth.get_string("salt") == "saltsalt" && auth.get_string("challenge") == "challenge123"
+    let bad = ws_handle_message(mut ctx, mut sp, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"authentication\":\"nope\"}}")
+    assert bad.len() == 0 && sp.auth_failed && !sp.identified
+    let sp2 = ws_make_session("supersecret", "saltsalt", "challenge123")
+    let good = ws_handle_message(mut ctx, mut sp2, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"authentication\":\"fEtA2ENrQ6mVHggD20xncSqjyUP2yKBdl8WZNSS9f5Q=\"}}")
+    assert good.len() == 1 && sp2.identified && !sp2.auth_failed
+}
+
+priv fn ws_test_req(rid: str, rtype: str, rdata: str) -> str {
+    "{\"op\":6,\"d\":{\"requestType\":\"${rtype}\",\"requestId\":\"${rid}\",\"requestData\":${rdata}}}"
+}
+
+priv fn ws_test_send(mut ctx: ObsContext, mut s: WsSession, text: str) -> Data {
+    let out = ws_handle_message(mut ctx, mut s, text)
+    if out.len() == 0 { return Data.new() }
+    let msg = Data.from_json(out[0]) catch { obs.JsonError { .. } => return Data.new() }
+    msg
+}
+
+test "websocket requests: scenes, items, inputs, filters, outputs" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    // GetVersion
+    let v = ws_test_send(mut ctx, mut s, ws_test_req("1", "GetVersion", "{}"))
+    assert v.get_int("op") == 7
+    let vd = v.get_obj("d")
+    assert vd.get_string("requestType") == "GetVersion" && vd.get_string("requestId") == "1"
+    assert vd.get_obj("requestStatus").get_bool("result")
+    assert vd.get_obj("requestStatus").get_int("code") == 100
+    assert vd.get_obj("responseData").get_string("obsWebSocketVersion") == "5.5.0"
+
+    // CreateScene + GetSceneList
+    let cs = ws_test_send(mut ctx, mut s, ws_test_req("2", "CreateScene", "{\"sceneName\":\"Intro\"}"))
+    assert cs.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let dup = ws_test_send(mut ctx, mut s, ws_test_req("3", "CreateScene", "{\"sceneName\":\"Intro\"}"))
+    assert !dup.get_obj("d").get_obj("requestStatus").get_bool("result") && dup.get_obj("d").get_obj("requestStatus").get_int("code") == 601
+    let list = ws_test_send(mut ctx, mut s, ws_test_req("4", "GetSceneList", "{}"))
+    let ld = list.get_obj("d").get_obj("responseData")
+    assert ld.get_string("currentProgramSceneName") == "Scene"
+    assert ld.get_array("scenes").len() == 2
+
+    // Create a color source and add it to the Intro scene.
+    let src = ctx.add_source("Red", "color_source", {
+        let x = Data.new()
+        x.set_int("color", 0xFF0000FF)
+        x.set_int("width", 64)
+        x.set_int("height", 32)
+        x
+    })
+    let intro = ctx.find_scene_by_name("Intro") ?? 0
+    let created = ws_test_send(mut ctx, mut s, ws_test_req("5", "CreateSceneItem", "{\"sceneName\":\"Intro\",\"sourceName\":\"Red\"}"))
+    let cid = created.get_obj("d").get_obj("responseData").get_int("sceneItemId")
+    assert cid > 0
+    let items = ws_test_send(mut ctx, mut s, ws_test_req("6", "GetSceneItemList", "{\"sceneName\":\"Intro\"}"))
+    let arr = items.get_obj("d").get_obj("responseData").get_array("sceneItems")
+    assert arr.len() == 1
+    let idq = ws_test_send(mut ctx, mut s, ws_test_req("7", "GetSceneItemId", "{\"sceneName\":\"Intro\",\"sourceName\":\"Red\"}"))
+    assert idq.get_obj("d").get_obj("responseData").get_int("sceneItemId") == cid
+    let dis = ws_test_send(mut ctx, mut s, ws_test_req("8", "SetSceneItemEnabled", "{\"sceneName\":\"Intro\",\"sceneItemId\":${cid},\"sceneItemEnabled\":false}"))
+    assert dis.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let en = ws_test_send(mut ctx, mut s, ws_test_req("9", "GetSceneItemEnabled", "{\"sceneName\":\"Intro\",\"sceneItemId\":${cid}}"))
+    assert !en.get_obj("d").get_obj("responseData").get_bool("sceneItemEnabled")
+    // Transform round trip.
+    let st = ws_test_send(mut ctx, mut s, ws_test_req("10", "SetSceneItemTransform", "{\"sceneName\":\"Intro\",\"sceneItemId\":${cid},\"sceneItemTransform\":{\"positionX\":100,\"positionY\":50,\"scaleX\":2.0,\"scaleY\":2.0,\"rotation\":15,\"cropLeft\":4,\"blendMode\":\"OBS_BLEND_SCREEN\",\"boundsType\":\"OBS_BOUNDS_SCALE_INNER\",\"boundsWidth\":200,\"boundsHeight\":100}}"))
+    assert st.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let gt = ws_test_send(mut ctx, mut s, ws_test_req("11", "GetSceneItemTransform", "{\"sceneName\":\"Intro\",\"sceneItemId\":${cid}}"))
+    let tr = gt.get_obj("d").get_obj("responseData").get_obj("sceneItemTransform")
+    assert tr.get_double("positionX") == 100.0 && tr.get_double("rotation") == 15.0
+    assert tr.get_int("cropLeft") == 4 && tr.get_string("blendMode") == "OBS_BLEND_SCREEN"
+    assert tr.get_string("boundsType") == "OBS_BOUNDS_SCALE_INNER" && tr.get_double("boundsWidth") == 200.0
+    assert tr.get_double("sourceWidth") == 64.0 && tr.get_double("sourceHeight") == 32.0
+    let it = ctx.get_scene(intro) ?? Scene.new(0, "")
+    assert it.items[0].transform.rot == 15.0 && it.items[0].blend_type == .Screen
+
+    // Switch program scene (instant cut), studio mode toggle.
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("12", "SetCurrentSceneTransition", "{\"transitionName\":\"Cut\"}"))
+    let sp = ws_test_send(mut ctx, mut s, ws_test_req("13", "SetCurrentProgramScene", "{\"sceneName\":\"Intro\"}"))
+    assert sp.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let cp = ws_test_send(mut ctx, mut s, ws_test_req("14", "GetCurrentProgramScene", "{}"))
+    assert cp.get_obj("d").get_obj("responseData").get_string("sceneName") == "Intro"
+    let sm = ws_test_send(mut ctx, mut s, ws_test_req("15", "SetStudioModeEnabled", "{\"studioModeEnabled\":true}"))
+    assert sm.get_obj("d").get_obj("requestStatus").get_bool("result") && ctx.studio_mode
+    let gs = ws_test_send(mut ctx, mut s, ws_test_req("16", "GetStudioModeEnabled", "{}"))
+    assert gs.get_obj("d").get_obj("responseData").get_bool("studioModeEnabled")
+
+    // Input requests.
+    let il = ws_test_send(mut ctx, mut s, ws_test_req("17", "GetInputList", "{}"))
+    assert il.get_obj("d").get_obj("responseData").get_array("inputs").len() == 1
+    let mt = ws_test_send(mut ctx, mut s, ws_test_req("18", "SetInputMute", "{\"inputName\":\"Red\",\"inputMuted\":true}"))
+    assert mt.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let gm = ws_test_send(mut ctx, mut s, ws_test_req("19", "GetInputMute", "{\"inputName\":\"Red\"}"))
+    assert gm.get_obj("d").get_obj("responseData").get_bool("inputMuted")
+    let tm = ws_test_send(mut ctx, mut s, ws_test_req("20", "ToggleInputMute", "{\"inputName\":\"Red\"}"))
+    assert !tm.get_obj("d").get_obj("responseData").get_bool("inputMuted")
+    let sv = ws_test_send(mut ctx, mut s, ws_test_req("21", "SetInputVolume", "{\"inputName\":\"Red\",\"inputVolumeDb\":-6.0}"))
+    assert sv.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let gv = ws_test_send(mut ctx, mut s, ws_test_req("22", "GetInputVolume", "{\"inputName\":\"Red\"}"))
+    let vd2 = gv.get_obj("d").get_obj("responseData")
+    assert (vd2.get_double("inputVolumeDb") + 6.0).abs() < 0.001
+    assert (vd2.get_double("inputVolumeMul") - 0.501187).abs() < 0.001
+    let ss = ws_test_send(mut ctx, mut s, ws_test_req("23", "SetInputSettings", "{\"inputName\":\"Red\",\"inputSettings\":{\"width\":128,\"height\":64}}"))
+    assert ss.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let gis = ws_test_send(mut ctx, mut s, ws_test_req("24", "GetInputSettings", "{\"inputName\":\"Red\"}"))
+    let iset = gis.get_obj("d").get_obj("responseData").get_obj("inputSettings")
+    assert iset.get_int("width") == 128 && iset.get_int("height") == 64 && iset.get_int("color") == 0xFF0000FF
+    let dims = source_dimensions(ctx, src)
+    assert dims.0 == 128 && dims.1 == 64
+
+    // Filters.
+    let cf = ws_test_send(mut ctx, mut s, ws_test_req("25", "CreateSourceFilter", "{\"sourceName\":\"Red\",\"filterName\":\"Crop\",\"filterKind\":\"crop_filter\",\"filterSettings\":{\"left\":8}}"))
+    assert cf.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let fl = ws_test_send(mut ctx, mut s, ws_test_req("26", "GetSourceFilterList", "{\"sourceName\":\"Red\"}"))
+    let farr = fl.get_obj("d").get_obj("responseData").get_array("filters")
+    assert farr.len() == 1
+    let fe = ws_test_send(mut ctx, mut s, ws_test_req("27", "SetSourceFilterEnabled", "{\"sourceName\":\"Red\",\"filterName\":\"Crop\",\"filterEnabled\":false}"))
+    assert fe.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let gf = ws_test_send(mut ctx, mut s, ws_test_req("28", "GetSourceFilter", "{\"sourceName\":\"Red\",\"filterName\":\"Crop\"}"))
+    let gfd = gf.get_obj("d").get_obj("responseData")
+    assert !gfd.get_bool("filterEnabled") && gfd.get_string("filterKind") == "crop_filter"
+    let fs = ws_test_send(mut ctx, mut s, ws_test_req("29", "SetSourceFilterSettings", "{\"sourceName\":\"Red\",\"filterName\":\"Crop\",\"filterSettings\":{\"left\":12}}"))
+    assert fs.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let rmf = ws_test_send(mut ctx, mut s, ws_test_req("30", "RemoveSourceFilter", "{\"sourceName\":\"Red\",\"filterName\":\"Crop\"}"))
+    assert rmf.get_obj("d").get_obj("requestStatus").get_bool("result")
+
+    // Screenshot returns a PNG data URL.
+    let shot = ws_test_send(mut ctx, mut s, ws_test_req("31", "GetSourceScreenshot", "{\"sourceName\":\"Red\",\"imageFormat\":\"png\"}"))
+    let img = shot.get_obj("d").get_obj("responseData").get_string("imageData")
+    assert img.starts_with("data:image/png;base64,")
+    // Recording / streaming state toggles.
+    let sr = ws_test_send(mut ctx, mut s, ws_test_req("32", "StartRecord", "{}"))
+    assert sr.get_obj("d").get_obj("requestStatus").get_bool("result") && ctx.recording
+    let rs = ws_test_send(mut ctx, mut s, ws_test_req("33", "GetRecordStatus", "{}"))
+    assert rs.get_obj("d").get_obj("responseData").get_bool("outputActive")
+    let tr2 = ws_test_send(mut ctx, mut s, ws_test_req("34", "ToggleRecord", "{}"))
+    assert !tr2.get_obj("d").get_obj("responseData").get_bool("outputActive") && !ctx.recording
+    let ss2 = ws_test_send(mut ctx, mut s, ws_test_req("35", "StartStream", "{}"))
+    assert ss2.get_obj("d").get_obj("requestStatus").get_bool("result") && ctx.streaming
+    let sts = ws_test_send(mut ctx, mut s, ws_test_req("36", "GetStreamStatus", "{}"))
+    assert sts.get_obj("d").get_obj("responseData").get_bool("outputActive")
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("37", "StopStream", "{}"))
+    assert !ctx.streaming
+    // Unknown request fails cleanly.
+    let unk = ws_test_send(mut ctx, mut s, ws_test_req("38", "NoSuchRequest", "{}"))
+    assert !unk.get_obj("d").get_obj("requestStatus").get_bool("result")
+    assert unk.get_obj("d").get_obj("requestStatus").get_int("code") == 204
+    // Video settings.
+    let svs = ws_test_send(mut ctx, mut s, ws_test_req("39", "SetVideoSettings", "{\"baseWidth\":1280,\"baseHeight\":720,\"outputWidth\":640,\"outputHeight\":360,\"fpsNumerator\":30,\"fpsDenominator\":1}"))
+    assert svs.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let gvs = ws_test_send(mut ctx, mut s, ws_test_req("40", "GetVideoSettings", "{}"))
+    let vsd = gvs.get_obj("d").get_obj("responseData")
+    assert vsd.get_int("baseWidth") == 1280 && vsd.get_int("outputHeight") == 360 && vsd.get_int("fpsNumerator") == 30
+}
+
+test "websocket batch requests, events and broadcasts" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":2047}}")
+    // Request batch with two requests.
+    let batch = "{\"op\":8,\"d\":{\"requestId\":\"batch-1\",\"requests\":[{\"requestType\":\"GetVersion\",\"requestId\":\"a\"},{\"requestType\":\"GetSceneList\",\"requestId\":\"b\"}]}}"
+    let out = ws_handle_message(mut ctx, mut s, batch)
+    assert out.len() == 1
+    let m = Data.from_json(out[0]) catch { obs.JsonError { .. } => Data.new() }
+    assert m.get_int("op") == 9
+    let bd = m.get_obj("d")
+    assert bd.get_string("requestId") == "batch-1"
+    let results = bd.get_array("results")
+    assert results.len() == 2
+    // BroadcastCustomEvent queues an event after the response.
+    let bc = "{\"op\":6,\"d\":{\"requestType\":\"BroadcastCustomEvent\",\"requestId\":\"c1\",\"requestData\":{\"eventData\":{\"hello\":\"world\"}}}}"
+    let out2 = ws_handle_message(mut ctx, mut s, bc)
+    assert out2.len() == 2
+    let resp = Data.from_json(out2[0]) catch { obs.JsonError { .. } => Data.new() }
+    assert resp.get_int("op") == 7
+    let ev = Data.from_json(out2[1]) catch { obs.JsonError { .. } => Data.new() }
+    assert ev.get_int("op") == 5
+    assert ev.get_obj("d").get_string("eventType") == "CustomEvent"
+    assert ev.get_obj("d").get_obj("eventData").get_string("hello") == "world"
+    // A request that changes program scene (Cut) emits CurrentProgramSceneChanged.
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":6,\"d\":{\"requestType\":\"SetCurrentSceneTransition\",\"requestId\":\"t\",\"requestData\":{\"transitionName\":\"Cut\"}}}")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":6,\"d\":{\"requestType\":\"CreateScene\",\"requestId\":\"s\",\"requestData\":{\"sceneName\":\"B\"}}}")
+    let out3 = ws_handle_message(mut ctx, mut s, "{\"op\":6,\"d\":{\"requestType\":\"SetCurrentProgramScene\",\"requestId\":\"p\",\"requestData\":{\"sceneName\":\"B\"}}}")
+    assert out3.len() >= 2
+    let found = false
+    for o in out3 {
+        let mm = Data.from_json(o) catch { obs.JsonError { .. } => Data.new() }
+        if mm.get_int("op") == 5 && mm.get_obj("d").get_string("eventType") == "CurrentProgramSceneChanged" {
+            assert mm.get_obj("d").get_obj("eventData").get_string("sceneName") == "B"
+            found = true
+        }
+    }
+    assert found
+}
+
+test "websocket loopback connection serves hello, identify and requests" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let ctx = ObsContext.new()
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port: 0 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 }) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => return }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port }, .None) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move server)
+        // Send HTTP upgrade + Identify in one go.
+        let req = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let identify = ws_encode_frame(1, std.bytes.of_str("{\"op\":1,\"d\":{\"rpcVersion\":1}}"), true, [1, 2, 3, 4])
+        let rq = ws_encode_frame(1, std.bytes.of_str("{\"op\":6,\"d\":{\"requestType\":\"GetVersion\",\"requestId\":\"r1\"}}"), true, [5, 6, 7, 8])
+        let hello_req = Vec.new()
+        hello_req.push_str(req)
+        hello_req.push_bytes(identify)
+        hello_req.push_bytes(rq)
+        let _ = std.sys.Net.send(client, hello_req) catch { std.sys.IoError { .. } => { assert false } }
+        // Server processes the Identify and GetVersion messages.
+        let processed = ws_handle_connection(mut ctx, server, "", 2)
+        assert processed == 2
+        // Client reads HTTP 101 + Hello + Identified + GetVersion response.
+        let buf = std.bytes.Bytes.new()
+        let got: u64 = 0
+        while got < 1024 {
+            let n = std.sys.Net.recv_upto(client, mut buf, 4096) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { break }
+            got += n
+            if std.text.contains(std.text.from_utf8_lossy(buf.view_of()), "requestId") { break }
+        }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        assert text.starts_with("HTTP/1.1 101 Switching Protocols")
+        assert std.text.contains(text, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert std.text.contains(text, "obsWebSocketVersion")
+        assert std.text.contains(text, "negotiatedRpcVersion")
+        assert std.text.contains(text, "GetVersion")
+        assert std.text.contains(text, "requestId")
+    }
+}
+
+test "websocket reidentify requires prior authentication" {
+    let ctx = ObsContext.new()
+    let sp = ws_make_session("secret", "salt", "challenge")
+    let out = ws_handle_message(mut ctx, mut sp, "{\"op\":3,\"d\":{\"rpcVersion\":1}}")
+    assert out.len() == 0 && sp.auth_failed && !sp.identified
+}
+
+test "websocket batch haltOnFailure stops on first error" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    let batch = "{\"op\":8,\"d\":{\"requestId\":\"b1\",\"haltOnFailure\":true,\"requests\":[{\"requestType\":\"GetSceneItemList\",\"requestId\":\"bad\",\"requestData\":{\"sceneName\":\"Nope\"}},{\"requestType\":\"GetVersion\",\"requestId\":\"ok\"}]}}"
+    let out = ws_handle_message(mut ctx, mut s, batch)
+    assert out.len() == 1
+    let m = Data.from_json(out[0]) catch { obs.JsonError { .. } => Data.new() }
+    let results = m.get_obj("d").get_array("results")
+    assert results.len() == 1
+    let batch2 = "{\"op\":8,\"d\":{\"requestId\":\"b2\",\"haltOnFailure\":false,\"requests\":[{\"requestType\":\"GetSceneItemList\",\"requestId\":\"bad\",\"requestData\":{\"sceneName\":\"Nope\"}},{\"requestType\":\"GetVersion\",\"requestId\":\"ok\"}]}}"
+    let out2 = ws_handle_message(mut ctx, mut s, batch2)
+    assert out2.len() == 1
+    let m2 = Data.from_json(out2[0]) catch { obs.JsonError { .. } => Data.new() }
+    assert m2.get_obj("d").get_array("results").len() == 2
+}
+
+test "websocket events still emit after the signal log wraps" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1,\"eventSubscriptions\":2047}}")
+    ctx.signals.log_limit = 4
+    for _ in 0..6u64 { ctx.signals.emit_simple(SIGNAL_SOURCE_UPDATE, 1) }
+    assert ctx.signals.log.len() == 4
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":6,\"d\":{\"requestType\":\"SetCurrentSceneTransition\",\"requestId\":\"t\",\"requestData\":{\"transitionName\":\"Cut\"}}}")
+    let out = ws_handle_message(mut ctx, mut s, "{\"op\":6,\"d\":{\"requestType\":\"SetCurrentProgramScene\",\"requestId\":\"p\",\"requestData\":{\"sceneName\":\"Scene\"}}}")
+    let found = false
+    for o in out {
+        let mm = Data.from_json(o) catch { obs.JsonError { .. } => Data.new() }
+        if mm.get_int("op") == 5 && mm.get_obj("d").get_string("eventType") == "CurrentProgramSceneChanged" {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "websocket RemoveScene keeps program and preview valid" {
+    let ctx = ObsContext.new()
+    let s = ws_make_session("", "", "")
+    let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("1", "CreateScene", "{\"sceneName\":\"Second\"}"))
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("2", "SetCurrentSceneTransition", "{\"transitionName\":\"Cut\"}"))
+    let _ = ws_test_send(mut ctx, mut s, ws_test_req("3", "SetCurrentProgramScene", "{\"sceneName\":\"Second\"}"))
+    let rm = ws_test_send(mut ctx, mut s, ws_test_req("4", "RemoveScene", "{\"sceneName\":\"Second\"}"))
+    assert rm.get_obj("d").get_obj("requestStatus").get_bool("result")
+    let cp = ws_test_send(mut ctx, mut s, ws_test_req("5", "GetCurrentProgramScene", "{}"))
+    assert cp.get_obj("d").get_obj("responseData").get_string("sceneName") == "Scene"
+    let cv = ws_test_send(mut ctx, mut s, ws_test_req("6", "GetCurrentPreviewScene", "{}"))
+    assert cv.get_obj("d").get_obj("responseData").get_string("sceneName") == "Scene"
+    assert ctx.scene_index(ctx.program_scene_id) is .Some(_)
+    assert ctx.scene_index(ctx.preview_scene_id) is .Some(_)
+}
+
+test "websocket hotkey requests execute actions" {
+    provide { std.sys.MemFs() } {
+        let ctx = ObsContext.new()
+        let s = ws_make_session("", "", "")
+        let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+        let _ = ws_test_send(mut ctx, mut s, ws_test_req("1", "TriggerHotkeyByName", "{\"hotkeyName\":\"OBSBasic.ToggleStudioMode\"}"))
+        assert ctx.studio_mode
+        let _ = ws_test_send(mut ctx, mut s, ws_test_req("2", "TriggerHotkeyByName", "{\"hotkeyName\":\"OBSBasic.StartRecording\"}"))
+        assert ctx.recording && ctx.rec_output is .Some(_)
+        let _ = ws_test_send(mut ctx, mut s, ws_test_req("3", "TriggerHotkeyByName", "{\"hotkeyName\":\"OBSBasic.StopRecording\"}"))
+        assert !ctx.recording
+        assert ctx.flush_recording()
+        let exists = std.sys.Fs.exists("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => false }
+        assert exists
+    }
+}
+
+test "websocket recording writes a file and reports its path" {
+    provide { std.sys.MemFs() } {
+        let ctx = ObsContext.new()
+        ctx.set_video_settings(VideoSettings { base_width: 16, base_height: 16, output_width: 16, output_height: 16, fps_num: 30, ..VideoSettings {} })
+        let s = ws_make_session("", "", "")
+        let _ = ws_handle_message(mut ctx, mut s, "{\"op\":1,\"d\":{\"rpcVersion\":1}}")
+        let sr = ws_test_send(mut ctx, mut s, ws_test_req("1", "StartRecord", "{}"))
+        assert sr.get_obj("d").get_obj("requestStatus").get_bool("result")
+        let rec = std.mem.take(mut ctx.rec_output)
+        match rec {
+            .Some(r) => {
+                let _ = r.push_context(mut ctx, 33.333)
+                ctx.advance(33.333)
+                ctx.rec_output = .Some(r)
+            },
+            .None => { assert false },
+        }
+        let st = ws_test_send(mut ctx, mut s, ws_test_req("2", "StopRecord", "{}"))
+        let rd = st.get_obj("d").get_obj("responseData")
+        assert rd.get_string("outputPath") == "recordings/bloodobs_001.mp4"
+        assert rd.get_int("outputDuration") >= 33
+        assert !ctx.recording
+        assert ctx.flush_recording()
+        let bytes = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert bytes_contains_ascii(bytes, "ftyp") && bytes_contains_ascii(bytes, "moov")
+    }
+}
+
+test "websocket disconnect finalizes an active recording" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        let ctx = ObsContext.new()
+        ctx.set_video_settings(VideoSettings { base_width: 16, base_height: 16, output_width: 16, output_height: 16, fps_num: 30, ..VideoSettings {} })
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port: 0 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 }) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => return }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port }, .None) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        defer std.sys.Net.close_quiet(move server)
+        let req = "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let identify = ws_encode_frame(1, std.bytes.of_str("{\"op\":1,\"d\":{\"rpcVersion\":1}}"), true, [1, 2, 3, 4])
+        let start = ws_encode_frame(1, std.bytes.of_str(ws_test_req("s1", "StartRecord", "{}")), true, [5, 6, 7, 8])
+        let all = Vec.new()
+        all.push_str(req)
+        all.push_bytes(identify)
+        all.push_bytes(start)
+        let _ = std.sys.Net.send(client, all) catch { std.sys.IoError { .. } => { assert false } }
+        let processed = ws_handle_connection(mut ctx, server, "", 2)
+        assert processed == 2
+        assert !ctx.recording && ctx.rec_output is .None && ctx.rec_pending_finalize is .None
+        let bytes = std.sys.Fs.read("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert bytes_contains_ascii(bytes, "ftyp") && bytes_contains_ascii(bytes, "moov")
+    }
+}

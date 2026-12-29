@@ -1,0 +1,652 @@
+/// Encoders (libobs/obs-encoder.c + plugins/obs-ffmpeg + obs-x264):
+/// MSB-first bitstream writer/reader, an H.264 Baseline I_PCM video encoder
+/// (valid AVC bitstreams decodable by standard players), PCM audio packers
+/// and encoder registry metadata.
+namespace obs
+
+pub struct BitWriter {
+    pub bytes: Vec<u8> = Vec.new()
+    pub cur: u8 = 0
+    pub nbits: u32 = 0
+}
+
+pub fn BitWriter.new() -> BitWriter { BitWriter {} }
+
+pub fn BitWriter.write_bit(mut w: BitWriter, b: bool) {
+    w.cur = (w.cur << 1) | (if b { 1u8 } else { 0u8 })
+    w.nbits += 1
+    if w.nbits == 8 {
+        w.bytes.push(w.cur)
+        w.cur = 0
+        w.nbits = 0
+    }
+}
+
+pub fn BitWriter.write_bits(mut w: BitWriter, value: u64, n: u32) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        let bit = ((value >> i.to_u64()) & 1) != 0
+        w.write_bit(bit)
+    }
+}
+
+/// Write one byte; fast path when already byte aligned.
+pub fn BitWriter.write_u8(mut w: BitWriter, v: u8) {
+    if w.nbits == 0 {
+        w.bytes.push(v)
+    } else {
+        w.write_bits(v.to_u64(), 8)
+    }
+}
+
+/// Unsigned Exp-Golomb code ue(v).
+pub fn BitWriter.write_ue(mut w: BitWriter, value: u64) {
+    let x = value + 1
+    let n = bit_len_u64(x)
+    let zeros = n - 1
+    let i = 0
+    while i < zeros {
+        w.write_bit(false)
+        i += 1
+    }
+    w.write_bits(x, n)
+}
+
+/// Signed Exp-Golomb code se(v).
+pub fn BitWriter.write_se(mut w: BitWriter, value: i64) {
+    let code: u64 = if value <= 0 { ((-value) * 2).to_u64() } else { (value * 2 - 1).to_u64() }
+    w.write_ue(code)
+}
+
+/// pcm_alignment_zero_bit / byte_alignment zero padding.
+pub fn BitWriter.align_zero(mut w: BitWriter) {
+    while w.nbits != 0 { w.write_bit(false) }
+}
+
+/// rbsp_trailing_bits: stop bit 1 followed by zero bits to byte alignment.
+pub fn BitWriter.trailing_bits(mut w: BitWriter) {
+    w.write_bit(true)
+    w.align_zero()
+}
+
+/// Finish and return the written bytes (pads a partial byte with zeros).
+pub fn BitWriter.finish(w: BitWriter) -> Vec<u8> {
+    let out = w.bytes.clone()
+    if w.nbits != 0 {
+        out.push(w.cur << (8 - w.nbits).to_u8())
+    }
+    out
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+priv fn bit_len_u64(x: u64) -> u32 {
+    let n: u32 = 0
+    let v = x
+    while v > 0 {
+        n += 1
+        v = v >> 1
+    }
+    n
+}
+
+/// MSB-first bitstream reader (RBSP parsing, tests and validation).
+pub struct BitReader {
+    pub bytes: Vec<u8> = Vec.new()
+    pub pos: u64 = 0
+}
+
+pub fn BitReader.new(bytes: Vec<u8>) -> BitReader {
+    BitReader { bytes: bytes.clone(), pos: 0 }
+}
+
+pub fn BitReader.read_bit(mut r: BitReader) -> Option<bool> {
+    let bit = r.pos
+    let byte_i = bit / 8
+    if byte_i >= r.bytes.len() { return .None }
+    let shift = 7 - (bit % 8)
+    let v = ((r.bytes[byte_i].to_u64() >> shift) & 1) != 0
+    r.pos += 1
+    .Some(v)
+}
+
+pub fn BitReader.read_bits(mut r: BitReader, n: u32) -> Option<u64> {
+    let out: u64 = 0
+    let i = 0
+    while i < n {
+        match r.read_bit() {
+            .Some(b) => { out = (out << 1) | (if b { 1 } else { 0 }) },
+            .None => return .None,
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn BitReader.read_ue(mut r: BitReader) -> Option<u64> {
+    let zeros: u32 = 0
+    while true {
+        match r.read_bit() {
+            .Some(b) => {
+                if b { break }
+                zeros += 1
+                if zeros > 63 { return .None }
+            },
+            .None => return .None,
+        }
+    }
+    if zeros == 0 { return .Some(0) }
+    match r.read_bits(zeros) {
+        .Some(rest) => .Some((1u64 << zeros.to_u64()) - 1 + rest),
+        .None => .None,
+    }
+}
+
+pub fn BitReader.read_se(mut r: BitReader) -> Option<i64> {
+    match r.read_ue() {
+        .Some(code) => {
+            if code % 2 == 0 {
+                .Some(-((code / 2).to_i64()))
+            } else {
+                .Some(((code + 1) / 2).to_i64())
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn BitReader.byte_aligned(r: BitReader) -> bool { (r.pos % 8) == 0 }
+
+// ---------------------------------------------------------------------------
+// H.264 Baseline I_PCM encoder
+// ---------------------------------------------------------------------------
+
+/// H.264 access unit for one video frame: SPS, PPS and an IDR slice (I_PCM).
+pub struct H264Frame {
+    pub sps: Vec<u8> = Vec.new()
+    pub pps: Vec<u8> = Vec.new()
+    pub idr: Vec<u8> = Vec.new()
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub level: u32 = 0
+}
+
+/// Insert emulation prevention bytes and prepend the NAL unit header.
+pub fn h264_nal(nal_type: u8, ref_idc: u8, rbsp: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    out.push((ref_idc << 5) | nal_type)
+    let zeros: u32 = 0
+    for b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(b)
+        if b == 0 { zeros += 1 } else { zeros = 0 }
+    }
+    out
+}
+
+/// Remove emulation prevention bytes (00 00 03 -> 00 00).
+pub fn h264_unescape(nal: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    let zeros: u32 = 0
+    for b in nal {
+        if zeros >= 2 && b == 3 {
+            zeros = 0
+            continue
+        }
+        out.push(b)
+        if b == 0 { zeros += 1 } else { zeros = 0 }
+    }
+    out
+}
+
+/// Sequence Parameter Set NAL unit (Baseline profile, 4:2:0, CAVLC).
+pub fn h264_sps(width: u32, height: u32) -> Vec<u8> {
+    let mb_w = (width + 15) / 16
+    let mb_h = (height + 15) / 16
+    let ew = width - (width % 2)
+    let eh = height - (height % 2)
+    let crop_right = (mb_w * 16 - ew) / 2
+    let crop_bottom = (mb_h * 16 - eh) / 2
+    let level: u32 = if mb_w * mb_h > 8192 { 51 } else { 40 }
+    let b = BitWriter.new()
+    b.write_bits(66, 8)
+    b.write_bit(true)
+    b.write_bit(true)
+    b.write_bit(false)
+    b.write_bit(false)
+    b.write_bits(0, 4)
+    b.write_bits(level.to_u64(), 8)
+    b.write_ue(0)
+    b.write_ue(0)
+    b.write_ue(2)
+    b.write_ue(1)
+    b.write_bit(false)
+    b.write_ue((mb_w - 1).to_u64())
+    b.write_ue((mb_h - 1).to_u64())
+    b.write_bit(true)
+    b.write_bit(true)
+    if crop_right > 0 || crop_bottom > 0 {
+        b.write_bit(true)
+        b.write_ue(0)
+        b.write_ue(crop_right.to_u64())
+        b.write_ue(0)
+        b.write_ue(crop_bottom.to_u64())
+    } else {
+        b.write_bit(false)
+    }
+    b.write_bit(false)
+    b.trailing_bits()
+    h264_nal(7, 3, b.finish())
+}
+
+/// Picture Parameter Set NAL unit.
+pub fn h264_pps() -> Vec<u8> {
+    let b = BitWriter.new()
+    b.write_ue(0)
+    b.write_ue(0)
+    b.write_bit(false)
+    b.write_bit(false)
+    b.write_ue(0)
+    b.write_ue(0)
+    b.write_ue(0)
+    b.write_bit(false)
+    b.write_bits(0, 2)
+    b.write_se(0)
+    b.write_se(0)
+    b.write_se(0)
+    b.write_bit(false)
+    b.write_bit(false)
+    b.write_bit(false)
+    b.trailing_bits()
+    h264_nal(8, 3, b.finish())
+}
+
+/// Encode one RGBA frame as an H.264 IDR picture using I_PCM macroblocks.
+pub fn h264_encode_frame(frame: Frame, cs: VideoColorspace, range: VideoRange) -> H264Frame {
+    let w = frame.width
+    let h = frame.height
+    let mb_w = (w + 15) / 16
+    let mb_h = (h + 15) / 16
+    let raw = frame.to_raw(.I420, cs, range)
+    let yp = raw.planes[0]
+    let up = raw.planes[1]
+    let vp = raw.planes[2]
+    let cw = (w + 1) / 2
+    let chh = (h + 1) / 2
+    let b = BitWriter.new()
+    b.write_ue(0)
+    b.write_ue(7)
+    b.write_ue(0)
+    b.write_bits(0, 4)
+    b.write_ue(0)
+    b.write_bit(false)
+    b.write_bit(false)
+    b.write_se(0)
+    for mby in 0..mb_h {
+        for mbx in 0..mb_w {
+            b.write_ue(25)
+            b.align_zero()
+            for y in 0..16u32 {
+                let py = min_u32(mby * 16 + y, h - 1)
+                for x in 0..16u32 {
+                    let px = min_u32(mbx * 16 + x, w - 1)
+                    b.write_u8(yp[(py * w + px).to_u64()])
+                }
+            }
+            for y in 0..8u32 {
+                let py = min_u32(mby * 8 + y, chh - 1)
+                for x in 0..8u32 {
+                    let px = min_u32(mbx * 8 + x, cw - 1)
+                    b.write_u8(up[(py * cw + px).to_u64()])
+                }
+            }
+            for y in 0..8u32 {
+                let py = min_u32(mby * 8 + y, chh - 1)
+                for x in 0..8u32 {
+                    let px = min_u32(mbx * 8 + x, cw - 1)
+                    b.write_u8(vp[(py * cw + px).to_u64()])
+                }
+            }
+        }
+    }
+    b.trailing_bits()
+    let sps = h264_sps(w, h)
+    let pps = h264_pps()
+    let level = if mb_w * mb_h > 8192 { 51 } else { 40 }
+    H264Frame {
+        sps,
+        pps,
+        idr: h264_nal(5, 3, b.finish()),
+        width: w,
+        height: h,
+        level,
+    }
+}
+
+/// Annex B byte stream for a NAL unit (4-byte start code).
+pub fn h264_annexb(nal: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    out.push(0)
+    out.push(0)
+    out.push(0)
+    out.push(1)
+    for i in 0..nal.len() { out.push(nal[i]) }
+    out
+}
+
+/// Length-prefixed AVCC sample data from NAL units (FLV / MP4).
+pub fn h264_avcc_packet(nals: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = Vec.new()
+    for nal in nals {
+        let n = nal.len()
+        out.push(((n >> 24) & 0xff).to_u8())
+        out.push(((n >> 16) & 0xff).to_u8())
+        out.push(((n >> 8) & 0xff).to_u8())
+        out.push((n & 0xff).to_u8())
+        for i in 0..nal.len() { out.push(nal[i]) }
+    }
+    out
+}
+
+/// AVCDecoderConfigurationRecord (avcC) for FLV / MP4.
+pub fn h264_avc_config(sps: Vec<u8>, pps: Vec<u8>) -> Vec<u8> {
+    let out = Vec.new()
+    out.push(1)
+    if sps.len() > 3 {
+        out.push(sps[1])
+        out.push(sps[2])
+        out.push(sps[3])
+    } else {
+        out.push(66)
+        out.push(0xC0)
+        out.push(40)
+    }
+    out.push(0xFF)
+    out.push(0xE1)
+    out.push(((sps.len() >> 8) & 0xff).to_u8())
+    out.push((sps.len() & 0xff).to_u8())
+    for i in 0..sps.len() { out.push(sps[i]) }
+    out.push(1)
+    out.push(((pps.len() >> 8) & 0xff).to_u8())
+    out.push((pps.len() & 0xff).to_u8())
+    for i in 0..pps.len() { out.push(pps[i]) }
+    out
+}
+
+/// Parse an SPS NAL unit into (width, height, level_idc).
+pub fn h264_parse_sps(sps: Vec<u8>) -> Option<(u32, u32, u32)> {
+    if sps.len() < 4 { return .None }
+    let rbsp = h264_unescape(sps[1..sps.len()].to_vec())
+    let r = BitReader.new(rbsp)
+    let profile = r.read_bits(8) ?? return .None
+    let _flags = r.read_bits(8) ?? return .None
+    let level = r.read_bits(8) ?? return .None
+    let _sps_id = r.read_ue() ?? return .None
+    if profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 || profile == 86 || profile == 118 || profile == 128 {
+        let chroma = r.read_ue() ?? return .None
+        if chroma == 3 { let _ = r.read_bit() ?? return .None }
+        let _ = r.read_ue() ?? return .None
+        let _ = r.read_ue() ?? return .None
+        let _ = r.read_bit() ?? return .None
+        if r.read_bit() ?? return .None {
+            let n = if chroma != 3 { 8u32 } else { 12u32 }
+            let i = 0
+            while i < n {
+                let _ = r.read_ue() ?? return .None
+                i += 1
+            }
+        }
+    }
+    let _log2_max_frame_num = r.read_ue() ?? return .None
+    let poc_type = r.read_ue() ?? return .None
+    if poc_type == 0 {
+        let _ = r.read_ue() ?? return .None
+    } else if poc_type == 1 {
+        let _ = r.read_bit() ?? return .None
+        let _ = r.read_se() ?? return .None
+        let _ = r.read_se() ?? return .None
+        let n = r.read_ue() ?? return .None
+        let i = 0
+        while i < n {
+            let _ = r.read_se() ?? return .None
+            i += 1
+        }
+    }
+    let _max_refs = r.read_ue() ?? return .None
+    let _gaps = r.read_bit() ?? return .None
+    let mb_w = (r.read_ue() ?? return .None) + 1
+    let mb_h_map = (r.read_ue() ?? return .None) + 1
+    let frame_mbs_only = r.read_bit() ?? return .None
+    if !frame_mbs_only {
+        let _ = r.read_bit() ?? return .None
+    }
+    let _direct8 = r.read_bit() ?? return .None
+    let crop_l: u64 = 0
+    let crop_r: u64 = 0
+    let crop_t: u64 = 0
+    let crop_b: u64 = 0
+    if r.read_bit() ?? return .None {
+        crop_l = r.read_ue() ?? return .None
+        crop_r = r.read_ue() ?? return .None
+        crop_t = r.read_ue() ?? return .None
+        crop_b = r.read_ue() ?? return .None
+    }
+    let mb_h = if frame_mbs_only { mb_h_map } else { mb_h_map * 2 }
+    let unit_x: u64 = 2
+    let unit_y: u64 = if frame_mbs_only { 2 } else { 4 }
+    let width = mb_w * 16 - (crop_l + crop_r) * unit_x
+    let height = mb_h * 16 - (crop_t + crop_b) * unit_y
+    .Some((width.to_u32(), height.to_u32(), level.to_u32()))
+}
+
+/// Recover the I_PCM luma plane from an IDR slice NAL unit (tests/validation).
+pub fn h264_parse_idr_luma(idr: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
+    if idr.len() < 2 { return .None }
+    let rbsp = h264_unescape(idr[1..idr.len()].to_vec())
+    let r = BitReader.new(rbsp)
+    let _first_mb = r.read_ue() ?? return .None
+    let _slice_type = r.read_ue() ?? return .None
+    let _pps_id = r.read_ue() ?? return .None
+    let _frame_num = r.read_bits(4) ?? return .None
+    let _idr_pic_id = r.read_ue() ?? return .None
+    let _no_output = r.read_bit() ?? return .None
+    let _long_term = r.read_bit() ?? return .None
+    let _qp_delta = r.read_se() ?? return .None
+    let mb_w = (width + 15) / 16
+    let mb_h = (height + 15) / 16
+    let pw = mb_w * 16
+    let ph = mb_h * 16
+    let luma = Vec.filled<u8>((pw * ph).to_u64(), 0)
+    for mby in 0..mb_h {
+        for mbx in 0..mb_w {
+            let mb_type = r.read_ue() ?? return .None
+            if mb_type != 25 { return .None }
+            while !BitReader.byte_aligned(r) {
+                let _ = r.read_bit() ?? return .None
+            }
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let v = r.read_bits(8) ?? return .None
+                    luma[((mby * 16 + y) * pw + mbx * 16 + x).to_u64()] = v.to_u8()
+                }
+            }
+            let skip = r.read_bits(128 * 8) ?? return .None
+            let _ = skip
+        }
+    }
+    .Some(luma)
+}
+
+// ---------------------------------------------------------------------------
+// Audio encoders (PCM)
+// ---------------------------------------------------------------------------
+
+/// Interleaved little-endian PCM bytes for an audio encoder id.
+pub fn encode_audio_packet(audio: AudioBuffer, encoder_id: str) -> Vec<u8> {
+    match encoder_id {
+        "ffmpeg_pcm_f32le" | "pcm_f32le" => audio.to_packed_f32(),
+        _ => audio.to_packed_s16(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry metadata
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum EncoderType {
+    Video
+    Audio
+}
+
+pub struct EncoderInfo {
+    pub id: str
+    pub name: str
+    pub kind: EncoderType = .Video
+    pub caps: u32 = 0
+}
+
+pub fn encoder_display_name(encoder_id: str) -> str {
+    match encoder_id {
+        "obs_x264" => "x264 (H.264 I_PCM)",
+        "ffmpeg_pcm_s16le" => "PCM 16-bit",
+        "ffmpeg_pcm_f32le" => "PCM 32-bit float",
+        _ => "Encoder",
+    }
+}
+
+pub fn encoder_defaults(encoder_id: str) -> Data {
+    let d = Data.new()
+    match encoder_id {
+        "obs_x264" => {
+            d.set_int("bitrate", 2500)
+            d.set_int("keyint_sec", 2)
+            d.set_string("rate_control", "CBR")
+            d.set_string("preset", "veryfast")
+            d.set_string("profile", "baseline")
+        },
+        "ffmpeg_pcm_s16le" | "ffmpeg_pcm_f32le" => {},
+        _ => {},
+    }
+    d
+}
+
+pub fn encoder_properties(encoder_id: str) -> Properties {
+    let p = Properties.new()
+    match encoder_id {
+        "obs_x264" => {
+            p.add_int("bitrate", "Bitrate (Kbit/s)", 2500, 0, 100000)
+            p.add_int("keyint_sec", "Keyframe Interval (s)", 2, 1, 20)
+            p.add_list("rate_control", "Rate Control", .Dropdown, "CBR")
+            p.add_item("rate_control", "CBR", "CBR")
+            p.add_item("rate_control", "ABR", "ABR")
+            p.add_item("rate_control", "CRF", "CRF")
+        },
+        _ => {},
+    }
+    p
+}
+
+pub fn encoder_infos() -> Vec<EncoderInfo> {
+    let out = Vec.new()
+    out.push(EncoderInfo { id: "obs_x264", name: "x264 (H.264 I_PCM)", kind: .Video, caps: 0 })
+    out.push(EncoderInfo { id: "ffmpeg_pcm_s16le", name: "PCM 16-bit", kind: .Audio, caps: 0 })
+    out.push(EncoderInfo { id: "ffmpeg_pcm_f32le", name: "PCM 32-bit float", kind: .Audio, caps: 0 })
+    out
+}
+
+pub fn encoder_by_id(encoder_id: str) -> Option<EncoderInfo> {
+    for e in encoder_infos() {
+        if e.id == encoder_id { return .Some(e.clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "bit writer and reader primitives" {
+    let w = BitWriter.new()
+    w.write_bits(0b101, 3)
+    w.write_ue(0)
+    w.write_ue(1)
+    w.write_ue(25)
+    w.write_se(-3)
+    w.write_se(2)
+    w.write_bit(true)
+    w.trailing_bits()
+    let bytes = w.finish()
+    let r = BitReader.new(bytes)
+    assert (r.read_bits(3) ?? 0) == 0b101
+    assert (r.read_ue() ?? 99) == 0
+    assert (r.read_ue() ?? 99) == 1
+    assert (r.read_ue() ?? 99) == 25
+    assert (r.read_se() ?? 99) == -3
+    assert (r.read_se() ?? 99) == 2
+    assert r.read_bit() == .Some(true)
+}
+
+test "h264 sps and pps structure" {
+    let sps = h264_sps(1920, 1080)
+    assert sps[0] == 0x67
+    let parsed = h264_parse_sps(sps) ?? (0, 0, 0)
+    assert parsed.0 == 1920 && parsed.1 == 1080
+    assert parsed.2 == 40
+    let sps2 = h264_sps(100, 60)
+    let p2 = h264_parse_sps(sps2) ?? (0, 0, 0)
+    assert p2.0 == 100 && p2.1 == 60
+    let pps = h264_pps()
+    assert pps[0] == 0x68 && pps.len() >= 4
+    let cfg = h264_avc_config(sps, pps)
+    assert cfg[0] == 1 && cfg[1] == 66 && cfg[5] == 0xE1
+    assert cfg.len() == 6 + 2 + sps.len() + 1 + 2 + pps.len()
+}
+
+test "h264 ipcm frame round trip" {
+    let f = Frame.new(20, 12)
+    for y in 0..12u32 {
+        for x in 0..20u32 {
+            f.set_pixel(x.to_i32(), y.to_i32(), (x * 12).to_u8(), (y * 20).to_u8(), 128, 255)
+        }
+    }
+    let enc = h264_encode_frame(f, .Cs709, .Partial)
+    assert enc.idr[0] == 0x65
+    assert enc.width == 20 && enc.height == 12
+    let sps_info = h264_parse_sps(enc.sps) ?? (0, 0, 0)
+    assert sps_info.0 == 20 && sps_info.1 == 12
+    let luma = h264_parse_idr_luma(enc.idr, 20, 12) ?? Vec.new()
+    assert luma.len() == 32 * 16
+    let raw = f.to_raw(.I420, .Cs709, .Partial)
+    let yp = raw.planes[0]
+    for y in 0..12u32 {
+        for x in 0..20u32 {
+            assert luma[(y * 32 + x).to_u64()] == yp[(y * 20 + x).to_u64()]
+        }
+    }
+    let annexb = h264_annexb(enc.idr)
+    assert annexb.len() == enc.idr.len() + 4 && annexb[3] == 1
+    let avcc = h264_avcc_packet([enc.sps.clone(), enc.pps.clone(), enc.idr.clone()].to_vec())
+    assert avcc.len() == enc.sps.len() + enc.pps.len() + enc.idr.len() + 12
+    assert avcc[3].to_u64() == enc.sps.len()
+}
+
+test "encoder registry and audio packets" {
+    let infos = encoder_infos()
+    assert infos.len() == 3
+    let x = encoder_by_id("obs_x264") ?? EncoderInfo { id: "", name: "" }
+    assert x.kind == .Video
+    let pcm = encoder_by_id("ffmpeg_pcm_s16le") ?? EncoderInfo { id: "", name: "" }
+    assert pcm.kind == .Audio
+    let b = AudioBuffer.tone(48000, .Mono, 10, 440.0, 0.5, .Sine, 0.0)
+    let s16 = encode_audio_packet(b, "ffmpeg_pcm_s16le")
+    assert s16.len() == 20
+    let f32b = encode_audio_packet(b, "ffmpeg_pcm_f32le")
+    assert f32b.len() == 40
+    assert encoder_defaults("obs_x264").get_int("bitrate") == 2500
+    assert encoder_properties("obs_x264").has("rate_control")
+}

@@ -1,0 +1,13 @@
+{
+  "allow": [
+    "unwired_export",
+    "clone_in_loop",
+    "bool_param_flag",
+    "swappable_str_params"
+  ],
+  "affine": [
+    "obs.VideoSettings",
+    "obs.AudioSettings",
+    "obs.ItemLayout"
+  ]
+}

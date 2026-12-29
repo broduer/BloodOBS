@@ -1,0 +1,1435 @@
+/// BloodOBS Studio: the native desktop front end (the OBS Studio basic window).
+/// Layout mirrors OBS Studio: menu bar, Scenes and Sources docks on the left,
+/// the program/preview canvas with transitions and output controls in the
+/// centre, and a Source / Filters / Audio mixer dock on the right.
+namespace bloodobs.ui
+
+pub const PREVIEW_W: f32 = 720.0
+pub const PREVIEW_H: f32 = 405.0
+
+@derive(Copy, Eq) pub enum Msg {
+    SelectScene(u64)
+    SelectItem(u64)
+    ToggleItemVisible(u64)
+    ToggleItemLocked(u64)
+    MoveItemUp(u64)
+    MoveItemDown(u64)
+    RemoveItem(u64)
+    AddColorSource
+    AddTextSource
+    AddTestPattern
+    AddScene
+    RemoveScene
+    TriggerTransition
+    ToggleStudioMode
+    ToggleRecording
+    ToggleStreaming
+    SelectTransition(u64)
+    SetTransitionDuration(i64)
+    ToggleMute(u64)
+    SetVolume(u64, i64)
+    SelectTab(u64)
+    ToggleFilter(u64, u64)
+    RemoveFilter(u64, u64)
+    AddFilter(u64, u64)
+    SetItemX(u64, i64)
+    SetItemY(u64, i64)
+    SetItemScale(u64, i64)
+    SetItemRotation(u64, i64)
+    SaveCollection
+    ResetDemo
+    Tick
+    Noop
+}
+
+/// A vector element of the studio preview: a transformed source quad (kind 0)
+/// in scene canvas coordinates, optionally carrying a label to overlay.
+pub struct PreviewShape {
+    pub kind: u8 = 0
+    pub x0: f32 = 0.0
+    pub y0: f32 = 0.0
+    pub x1: f32 = 0.0
+    pub y1: f32 = 0.0
+    pub x2: f32 = 0.0
+    pub y2: f32 = 0.0
+    pub x3: f32 = 0.0
+    pub y3: f32 = 0.0
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub alpha: f32 = 1.0
+    pub item_id: u64 = 0
+    pub label: str = ""
+    pub lx: f32 = 0.0
+    pub ly: f32 = 0.0
+}
+
+pub struct StudioState {
+    pub ctx: obs.ObsContext = obs.ObsContext {}
+    pub selected_scene: u64 = 0
+    pub selected_item: u64 = 0
+    pub selected_source: u64 = 0
+    pub tab: u64 = 0
+    pub preview: Vec<PreviewShape> = Vec.new()
+    pub status: str = ""
+    pub rec: Option<obs.Recording> = .None
+    pub rec_accum_ms: f32 = 0.0
+    pub initialized: bool = false
+}
+
+pub fn StudioState.new() -> StudioState {
+    let ctx = bloodobs.make_demo_context()
+    let prog = ctx.program_scene_id
+    let st = StudioState { ctx }
+    st.selected_scene = prog
+    st.status = "Ready - demo collection loaded"
+    st.initialized = true
+    st.rebuild_preview()
+    st
+}
+
+/// The scene the preview canvas shows: the preview scene in Studio Mode (or
+/// the pending target while a transition runs), otherwise the program scene.
+pub fn StudioState.preview_scene_id(st: StudioState) -> u64 {
+    if st.ctx.transition_active && st.ctx.pending_program_scene_id != 0 { return st.ctx.pending_program_scene_id }
+    if st.ctx.studio_mode { return st.ctx.preview_scene_id }
+    st.ctx.program_scene_id
+}
+
+/// The scene whose items the Scenes and Sources docks are editing.
+pub fn StudioState.dock_scene_id(st: StudioState) -> u64 {
+    if st.ctx.scene_index(st.selected_scene) is .Some(_) { return st.selected_scene }
+    st.preview_scene_id()
+}
+
+priv fn avg_color(f: obs.Frame) -> (u8, u8, u8) {
+    if f.width == 0 || f.height == 0 { return (90, 100, 120) }
+    let w = f.width.to_i32()
+    let h = f.height.to_i32()
+    let r: u64 = 0
+    let g: u64 = 0
+    let b: u64 = 0
+    let n: u64 = 0
+    let gy: i32 = 0
+    while gy < 8 {
+        let gx: i32 = 0
+        while gx < 8 {
+            let px = (gx * (w - 1)) / 7
+            let py = (gy * (h - 1)) / 7
+            let p = f.get_pixel(px, py)
+            if p.3 > 0 {
+                r += p.0.to_u64()
+                g += p.1.to_u64()
+                b += p.2.to_u64()
+                n += 1
+            }
+            gx += 1
+        }
+        gy += 1
+    }
+    if n == 0 { return (90, 100, 120) }
+    ((r / n).to_u8(), (g / n).to_u8(), (b / n).to_u8())
+}
+
+priv fn source_preview_color(s: obs.Source) -> (u8, u8, u8, f32, str) {
+    let kind = s.kind.clone()
+    match kind {
+        .Color { color, .. } => {
+            let c = obs.abgr_to_rgba(color)
+            (c.0, c.1, c.2, 1.0, "")
+        },
+        .Text { text, color, .. } => {
+            let c = obs.abgr_to_rgba(color)
+            (c.0, c.1, c.2, 0.22, text.clone())
+        },
+        .TestPattern { pattern, .. } => {
+            let col = match pattern {
+                .SmpteBars => (186u8, 186u8, 190u8),
+                .Checkerboard => (128u8, 128u8, 132u8),
+                .Gradient => (150u8, 152u8, 186u8),
+                .Noise => (108u8, 108u8, 112u8),
+                .ColorBars => (184u8, 162u8, 70u8),
+            }
+            (col.0, col.1, col.2, 1.0, "")
+        },
+        .Image { .. } => match s.loaded_image {
+            .Some(f) => {
+                let c = avg_color(f)
+                (c.0, c.1, c.2, 1.0, "")
+            },
+            .None => (92u8, 102u8, 124u8, 1.0, s.name.clone()),
+        },
+        .Slideshow { .. } => {
+            if s.loaded_frames.len() > 0 {
+                let c = avg_color(s.loaded_frames[0])
+                (c.0, c.1, c.2, 1.0, "")
+            } else {
+                (92u8, 102u8, 124u8, 1.0, s.name.clone())
+            }
+        },
+        .Media { .. } => match s.loaded_image {
+            .Some(f) => {
+                let c = avg_color(f)
+                (c.0, c.1, c.2, 1.0, "")
+            },
+            .None => {
+                if s.loaded_frames.len() > 0 {
+                    let c = avg_color(s.loaded_frames[0])
+                    (c.0, c.1, c.2, 1.0, "")
+                } else {
+                    (84u8, 90u8, 108u8, 1.0, s.name.clone())
+                }
+            },
+        },
+        .Capture { .. } => (48u8, 52u8, 66u8, 1.0, s.name.clone()),
+        .Scene { } | .Group { } => (70u8, 78u8, 98u8, 1.0, s.name.clone()),
+        _ => (80u8, 84u8, 92u8, 1.0, ""),
+    }
+}
+
+/// Rebuild the vector preview model from the previewed scene.
+pub fn StudioState.rebuild_preview(mut st: StudioState) {
+    st.preview.clear()
+    let scene_id = st.preview_scene_id()
+    let sc = match st.ctx.get_scene(scene_id) {
+        .Some(x) => x,
+        .None => return,
+    }
+    let base_w = st.ctx.video.base_width
+    let base_h = st.ctx.video.base_height
+    if base_w == 0 || base_h == 0 { return }
+    for it in sc.items {
+        if !it.visible { continue }
+        let src = match st.ctx.get_source(it.source_id) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        if !src.has_video() { continue }
+        let composite = match src.kind {
+            .Scene { } | .Group { } => true,
+            _ => false,
+        }
+        let sw: u32 = if src.width > 0 { src.width } else if composite { base_w } else { 1 }
+        let sh: u32 = if src.height > 0 { src.height } else if composite { base_h } else { 1 }
+        let corners = obs.item_corners(sw, sh, it.transform, it.crop)
+        let (r, g, b, alpha, label) = source_preview_color(src)
+        st.preview.push(PreviewShape {
+            kind: 0,
+            x0: corners[0].x,
+            y0: corners[0].y,
+            x1: corners[1].x,
+            y1: corners[1].y,
+            x2: corners[2].x,
+            y2: corners[2].y,
+            x3: corners[3].x,
+            y3: corners[3].y,
+            r,
+            g,
+            b,
+            alpha,
+            item_id: it.id,
+            label,
+            lx: corners[0].x,
+            ly: corners[0].y,
+        })
+    }
+}
+
+priv fn find_item_in(ctx: obs.ObsContext, scene_id: u64, item_id: u64) -> Option<obs.SceneItem> {
+    match ctx.get_scene(scene_id) {
+        .Some(sc) => sc.find_item(item_id),
+        .None => .None,
+    }
+}
+
+priv fn unique_source_name(ctx: obs.ObsContext, base: str) -> str {
+    if ctx.find_source_by_name(base) is .None { return base.clone() }
+    let n: u64 = 2
+    while n < 10000 {
+        let cand = "${base} ${n}"
+        if ctx.find_source_by_name(cand) is .None { return cand }
+        n += 1
+    }
+    "${base} copy"
+}
+
+priv fn unique_scene_name(ctx: obs.ObsContext) -> str {
+    let n: u64 = 2
+    while n < 10000 {
+        let cand = "Scene ${n}"
+        if ctx.find_scene_by_name(cand) is .None { return cand }
+        n += 1
+    }
+    "Scene copy"
+}
+
+priv fn unique_filter_name(src: obs.Source, base: str) -> str {
+    let n: u64 = 1
+    while n < 10000 {
+        let cand = if n == 1 { base.clone() } else { "${base} ${n}" }
+        let exists = true
+        exists = false
+        for f in src.filters {
+            if f.name == cand { exists = true }
+        }
+        if !exists { return cand }
+        n += 1
+    }
+    base.clone()
+}
+
+priv fn format_ms(ms: u64) -> str {
+    let total = ms / 1000
+    let m = total / 60
+    let sec = total % 60
+    let s2 = if sec < 10 { "0${sec}" } else { "${sec}" }
+    let m2 = if m < 10 { "0${m}" } else { "${m}" }
+    "${m2}:${s2}"
+}
+
+priv fn round1(x: f32) -> str {
+    let v = (x * 10.0).round() / 10.0
+    "${v}"
+}
+
+priv fn round2f(x: f32) -> str {
+    let v = (x * 100.0).round() / 100.0
+    "${v}"
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+priv fn next_recording_path() -> str needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("recordings") catch { std.sys.IoError { .. } => return "bloodobs.mp4" }
+    let n: u64 = 1
+    while n < 1000 {
+        let name = if n < 10 { "recordings/bloodobs_00${n}.mp4" } else if n < 100 { "recordings/bloodobs_0${n}.mp4" } else { "recordings/bloodobs_${n}.mp4" }
+        let exists = std.sys.Fs.exists(name) catch { std.sys.IoError { .. } => false }
+        if !exists { return name }
+        n += 1
+    }
+    "recordings/bloodobs.mp4"
+}
+
+// ---------------------------------------------------------------------------
+// State updates
+// ---------------------------------------------------------------------------
+
+pub fn on_studio(mut s: StudioState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match move msg {
+        Msg.SelectScene(id) => {
+            if s.ctx.scene_index(id) is .Some(_) {
+                s.selected_scene = id
+                s.selected_item = 0
+                s.selected_source = 0
+                if s.ctx.studio_mode {
+                    let _ = s.ctx.set_preview_scene(id)
+                } else {
+                    let _ = s.ctx.set_program_scene(id)
+                }
+                s.rebuild_preview()
+            }
+        },
+        Msg.SelectItem(iid) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    s.selected_scene = scene_id
+                    s.selected_item = it.id
+                    s.selected_source = it.source_id
+                    s.status = "Selected scene item"
+                },
+                .None => {},
+            }
+        },
+        Msg.ToggleItemVisible(iid) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let _ = s.ctx.set_item_visible(scene_id, iid, !it.visible)
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.ToggleItemLocked(iid) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let _ = s.ctx.set_item_locked(scene_id, iid, !it.locked)
+                },
+                .None => {},
+            }
+        },
+        Msg.MoveItemUp(iid) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(_it) => {
+                    let _ = s.ctx.move_item(scene_id, iid, .Up)
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.MoveItemDown(iid) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(_it) => {
+                    let _ = s.ctx.move_item(scene_id, iid, .Down)
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.RemoveItem(iid) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(_it) => {
+                    let _ = s.ctx.remove_scene_item(scene_id, iid)
+                    if s.selected_item == iid {
+                        s.selected_item = 0
+                        s.selected_source = 0
+                    }
+                    s.status = "Removed scene item"
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.AddColorSource => {
+            let scene_id = s.dock_scene_id()
+            let name = unique_source_name(s.ctx, "Color")
+            let d = obs.Data.new()
+            d.set_int("color", obs.rgba_to_abgr(216u8, 84u8, 72u8, 255u8).to_i64())
+            d.set_int("width", 640)
+            d.set_int("height", 360)
+            let sid = s.ctx.add_source(name.clone(), "color_source", d)
+            match s.ctx.add_scene_item(scene_id, sid) {
+                .Some(iid) => {
+                    let t = obs.TransformInfo {}
+                    t.alignment = obs.ALIGN_TOP_LEFT
+                    t.pos.x = ((s.ctx.video.base_width - 640) / 2).to_f32()
+                    t.pos.y = ((s.ctx.video.base_height - 360) / 2).to_f32()
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
+                    s.selected_item = iid
+                    s.selected_source = sid
+                    s.selected_scene = scene_id
+                    s.status = "Added ${name}".clone()
+                },
+                .None => {},
+            }
+            s.rebuild_preview()
+        },
+        Msg.AddTextSource => {
+            let scene_id = s.dock_scene_id()
+            let name = unique_source_name(s.ctx, "Text")
+            let d = obs.Data.new()
+            d.set_string("text", "New Text")
+            d.set_obj("font", {
+                let f = obs.Data.new()
+                f.set_string("face", "Arial")
+                f.set_int("size", 48)
+                f
+            })
+            d.set_int("color", 0xFFFFFF)
+            d.set_bool("outline", true)
+            d.set_int("outline_size", 2)
+            d.set_int("outline_color", 0x000000)
+            let sid = s.ctx.add_source(name.clone(), "text_gdiplus", d)
+            match s.ctx.add_scene_item(scene_id, sid) {
+                .Some(iid) => {
+                    let tw = match s.ctx.get_source(sid) { .Some(x) => x.width, .None => 100 }
+                    let th = match s.ctx.get_source(sid) { .Some(x) => x.height, .None => 40 }
+                    let t = obs.TransformInfo {}
+                    t.alignment = obs.ALIGN_TOP_LEFT
+                    t.pos.x = ((s.ctx.video.base_width - tw) / 2).to_f32()
+                    t.pos.y = ((s.ctx.video.base_height - th) / 2).to_f32()
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
+                    s.selected_item = iid
+                    s.selected_source = sid
+                    s.selected_scene = scene_id
+                    s.status = "Added ${name}".clone()
+                },
+                .None => {},
+            }
+            s.rebuild_preview()
+        },
+        Msg.AddTestPattern => {
+            let scene_id = s.dock_scene_id()
+            let name = unique_source_name(s.ctx, "Pattern")
+            let d = obs.Data.new()
+            d.set_string("pattern", "checkerboard")
+            d.set_int("width", 640)
+            d.set_int("height", 360)
+            let sid = s.ctx.add_source(name.clone(), "test_pattern", d)
+            match s.ctx.add_scene_item(scene_id, sid) {
+                .Some(iid) => {
+                    let t = obs.TransformInfo {}
+                    t.alignment = obs.ALIGN_TOP_LEFT
+                    t.pos.x = ((s.ctx.video.base_width - 640) / 2).to_f32()
+                    t.pos.y = ((s.ctx.video.base_height - 360) / 2).to_f32()
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
+                    s.selected_item = iid
+                    s.selected_source = sid
+                    s.selected_scene = scene_id
+                    s.status = "Added ${name}".clone()
+                },
+                .None => {},
+            }
+            s.rebuild_preview()
+        },
+        Msg.AddScene => {
+            let name = unique_scene_name(s.ctx)
+            let sid = s.ctx.add_scene(name.clone())
+            s.selected_scene = sid
+            s.selected_item = 0
+            s.selected_source = 0
+            if s.ctx.studio_mode {
+                let _ = s.ctx.set_preview_scene(sid)
+            }
+            s.status = "Added scene ${name}".clone()
+            s.rebuild_preview()
+        },
+        Msg.RemoveScene => {
+            let target = s.dock_scene_id()
+            if s.ctx.scenes.len() <= 1 {
+                s.status = "Cannot remove the last scene"
+            } else {
+                // Pick another scene to keep the program/preview valid.
+                let other = 0
+                for sc in s.ctx.scenes {
+                    if sc.id != target && !sc.is_group { other = sc.id }
+                }
+                if other != 0 {
+                    if s.ctx.program_scene_id == target {
+                        s.ctx.program_scene_id = other
+                        s.ctx.transition_active = false
+                        s.ctx.pending_program_scene_id = 0
+                    }
+                    if s.ctx.preview_scene_id == target { s.ctx.preview_scene_id = other }
+                    let _ = s.ctx.remove_source(target)
+                    s.selected_scene = other
+                    s.selected_item = 0
+                    s.selected_source = 0
+                    s.status = "Removed scene"
+                }
+            }
+            s.rebuild_preview()
+        },
+        Msg.TriggerTransition => {
+            if s.ctx.studio_mode {
+                let _ = s.ctx.trigger_studio_transition()
+                s.status = "Transition triggered"
+                s.rebuild_preview()
+            } else {
+                s.status = "Enable Studio Mode to transition from preview"
+            }
+        },
+        Msg.ToggleStudioMode => {
+            s.ctx.set_studio_mode(!s.ctx.studio_mode)
+            s.selected_scene = if s.ctx.studio_mode { s.ctx.preview_scene_id } else { s.ctx.program_scene_id }
+            s.selected_item = 0
+            s.status = if s.ctx.studio_mode { "Studio Mode enabled" } else { "Studio Mode disabled" }
+            s.rebuild_preview()
+        },
+        Msg.ToggleRecording => {
+            if s.ctx.recording {
+                let rec = std.mem.take(mut s.rec)
+                let path = s.ctx.recording_path.clone()
+                s.rec_accum_ms = 0.0
+                match rec {
+                    .Some(r) => {
+                        let wrote = r.finish_file()
+                        s.ctx.mark_recording(false)
+                        if wrote {
+                            let bytes = file_size(path)
+                            s.status = "Saved recording: ${path} (${bytes} bytes)"
+                        } else {
+                            s.status = "Recording stopped"
+                        }
+                    },
+                    .None => {
+                        s.ctx.mark_recording(false)
+                        s.status = "Recording stopped"
+                    },
+                }
+            } else {
+                let path = next_recording_path()
+                let r = obs.start_recording(s.ctx, .Mp4, path)
+                s.ctx.recording_path = path.clone()
+                s.ctx.mark_recording(true)
+                s.rec = .Some(r)
+                s.rec_accum_ms = 0.0
+                s.status = "Recording to ${path}".clone()
+            }
+        },
+        Msg.ToggleStreaming => {
+            if s.ctx.streaming {
+                s.ctx.mark_streaming(false)
+                s.status = "Streaming stopped"
+            } else {
+                s.ctx.mark_streaming(true)
+                s.status = "Streaming output active (RTMP transport is not implemented in BloodOBS)"
+            }
+        },
+        Msg.SelectTransition(tid) => {
+            let _ = s.ctx.set_active_transition(tid)
+            match s.ctx.get_transition(tid) {
+                .Some(t) => { s.status = "Transition: ${t.name}".clone() },
+                .None => {},
+            }
+        },
+        Msg.SetTransitionDuration(ms) => {
+            let dur = std.num.clamp(ms, 50, 10000).to_u32()
+            match s.ctx.transition_index(s.ctx.active_transition_id) {
+                .Some(ti) => {
+                    s.ctx.transitions[ti].duration_ms = dur
+                    let cur = s.ctx.transitions[ti].settings.clone()
+                    cur.set_int("duration", dur.to_i64())
+                    s.ctx.transitions[ti].settings = cur
+                },
+                .None => {},
+            }
+        },
+        Msg.ToggleMute(sid) => {
+            match s.ctx.get_source(sid) {
+                .Some(src) => {
+                    let _ = s.ctx.set_source_mute(sid, !src.muted)
+                },
+                .None => {},
+            }
+        },
+        Msg.SetVolume(sid, db10) => {
+            let db = db10.to_f32() / 10.0
+            if db < -100.0 { db = -100.0 }
+            if db > 0.0 { db = 0.0 }
+            let _ = s.ctx.set_source_volume_db(sid, db)
+        },
+        Msg.SelectTab(i) => {
+            s.tab = i
+        },
+        Msg.ToggleFilter(sid, fid) => {
+            match s.ctx.get_source(sid) {
+                .Some(src) => match src.get_filter(fid) {
+                    .Some(f) => { let _ = s.ctx.set_filter_enabled(sid, fid, !f.enabled) },
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+        Msg.RemoveFilter(sid, fid) => {
+            let _ = s.ctx.remove_source_filter(sid, fid)
+        },
+        Msg.AddFilter(sid, kind) => {
+            let ftype = match kind {
+                0 => "crop_filter",
+                1 => "color_filter_v2",
+                2 => "chroma_key_filter",
+                3 => "sharpness_filter",
+                _ => "gain_filter",
+            }
+            let base = match kind {
+                0 => "Crop/Pad",
+                1 => "Color Correction",
+                2 => "Chroma Key",
+                3 => "Sharpen",
+                _ => "Gain",
+            }
+            match s.ctx.get_source(sid) {
+                .Some(src) => {
+                    let fname = unique_filter_name(src, base)
+                    let _ = s.ctx.add_source_filter(sid, ftype.clone(), fname.clone(), obs.Data.new())
+                    s.status = "Added filter ${fname}".clone()
+                },
+                .None => {},
+            }
+        },
+        Msg.SetItemX(iid, v10) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
+                    t.pos.x = v10.to_f32() / 10.0
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.SetItemY(iid, v10) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
+                    t.pos.y = v10.to_f32() / 10.0
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.SetItemScale(iid, pct) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
+                    let f = pct.to_f32() / 100.0
+                    t.scale.x = f
+                    t.scale.y = f
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.SetItemRotation(iid, deg) => {
+            let scene_id = s.dock_scene_id()
+            match find_item_in(s.ctx, scene_id, iid) {
+                .Some(it) => {
+                    let t = it.transform
+                    t.rot = deg.to_f32()
+                    let _ = s.ctx.set_item_transform(scene_id, iid, t)
+                    s.rebuild_preview()
+                },
+                .None => {},
+            }
+        },
+        Msg.SaveCollection => {
+            let cpath = "collection.json"
+            let ppath = "profile.json"
+            let ok1 = bloodobs.save_scene_collection(s.ctx, cpath)
+            let ok2 = bloodobs.save_profile(s.ctx, ppath)
+            if ok1 && ok2 {
+                s.status = "Saved ${cpath} and ${ppath}".clone()
+            } else {
+                s.status = "Failed to save collection/profile"
+            }
+        },
+        Msg.ResetDemo => {
+            let rec = std.mem.take(mut s.rec)
+            let saved_path = s.ctx.recording_path.clone()
+            let saved = false
+            match rec {
+                .Some(r) => {
+                    saved = r.finish_file()
+                    if s.ctx.recording { s.ctx.mark_recording(false) }
+                },
+                .None => {
+                    if s.ctx.recording { s.ctx.mark_recording(false) }
+                },
+            }
+            s.rec = .None
+            s.rec_accum_ms = 0.0
+            s.ctx = bloodobs.make_demo_context()
+            s.selected_scene = s.ctx.program_scene_id
+            s.selected_item = 0
+            s.selected_source = 0
+            if saved {
+                s.status = "Saved recording: ${saved_path}; demo collection reloaded"
+            } else {
+                s.status = "Demo collection reloaded"
+            }
+            s.rebuild_preview()
+        },
+        Msg.Tick => {
+            let ui_dt = 1000.0 / 30.0
+            if s.ctx.recording {
+                let fps_num = if s.ctx.video.fps_num > 0 { s.ctx.video.fps_num } else { 30 }
+                let fps_den = if s.ctx.video.fps_den > 0 { s.ctx.video.fps_den } else { 1 }
+                let frame_ms = 1000.0 * fps_den.to_f32() / fps_num.to_f32()
+                if frame_ms < 1.0 { frame_ms = 1.0 }
+                s.rec_accum_ms += ui_dt
+                let rec = std.mem.take(mut s.rec)
+                match rec {
+                    .Some(r) => {
+                        let pushed: u64 = 0
+                        while s.rec_accum_ms >= frame_ms && pushed < 8 {
+                            s.rec_accum_ms -= frame_ms
+                            let _ = r.push_context(mut s.ctx, frame_ms)
+                            pushed += 1
+                        }
+                        s.rec = .Some(r)
+                    },
+                    .None => {},
+                }
+            }
+            s.ctx.advance(ui_dt)
+            if s.ctx.transition_active { s.rebuild_preview() }
+        },
+        Msg.Noop => {},
+    }
+    cmds.after(std.time.millis(33), Msg.Tick)
+}
+
+// ---------------------------------------------------------------------------
+// Preview painting
+// ---------------------------------------------------------------------------
+
+priv fn quad_solid(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, dx: f32, dy: f32, ink: ui.Color) {
+    ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), ui.canvas.Pt.new(cx, cy), ink, 0u32)
+    ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(cx, cy), ui.canvas.Pt.new(dx, dy), ink, 0u32)
+}
+
+priv fn paint_preview(s: StudioState, mut c: ui.canvas.Ctx) {
+    let bw = s.ctx.video.base_width.to_f32()
+    let bh = s.ctx.video.base_height.to_f32()
+    if bw <= 0.0 || bh <= 0.0 { return }
+    let sx = PREVIEW_W / bw
+    let sy = PREVIEW_H / bh
+    // Letterbox surround and scene canvas.
+    quad_solid(mut c, 0.0, 0.0, PREVIEW_W, 0.0, PREVIEW_W, PREVIEW_H, 0.0, PREVIEW_H, ui.Color.srgb(10u8, 10u8, 12u8, 1.0))
+    quad_solid(mut c, 0.0, 0.0, PREVIEW_W, 0.0, PREVIEW_W, PREVIEW_H, 0.0, PREVIEW_H, ui.Color.srgb(18u8, 18u8, 22u8, 1.0))
+    for sh in s.preview {
+        let col = ui.Color.srgb(sh.r, sh.g, sh.b, sh.alpha)
+        let ax = sh.x0 * sx
+        let ay = sh.y0 * sy
+        let bx = sh.x1 * sx
+        let by = sh.y1 * sy
+        let cx = sh.x2 * sx
+        let cy = sh.y2 * sy
+        let dx = sh.x3 * sx
+        let dy = sh.y3 * sy
+        quad_solid(mut c, ax, ay, bx, by, cx, cy, dx, dy, col)
+    }
+    // Selected item outline.
+    if s.selected_item != 0 {
+        let ink = ui.Color.srgb(255u8, 255u8, 255u8, 0.95)
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink }
+        for sh in s.preview {
+            if sh.item_id == s.selected_item {
+                let a = ui.canvas.Pt.new(sh.x0 * sx, sh.y0 * sy)
+                let b = ui.canvas.Pt.new(sh.x1 * sx, sh.y1 * sy)
+                let cc = ui.canvas.Pt.new(sh.x2 * sx, sh.y2 * sy)
+                let d = ui.canvas.Pt.new(sh.x3 * sx, sh.y3 * sy)
+                ui.canvas.Ctx.line(mut c, a, b, st)
+                ui.canvas.Ctx.line(mut c, b, cc, st)
+                ui.canvas.Ctx.line(mut c, cc, d, st)
+                ui.canvas.Ctx.line(mut c, d, a, st)
+            }
+        }
+    }
+    // Canvas frame.
+    let frame = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.srgb(64u8, 64u8, 70u8, 1.0) }
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(PREVIEW_W, 0.0), frame)
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(PREVIEW_W, 0.0), ui.canvas.Pt.new(PREVIEW_W, PREVIEW_H), frame)
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(PREVIEW_W, PREVIEW_H), ui.canvas.Pt.new(0.0, PREVIEW_H), frame)
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, PREVIEW_H), ui.canvas.Pt.new(0.0, 0.0), frame)
+}
+
+// ---------------------------------------------------------------------------
+// Docks and bars
+// ---------------------------------------------------------------------------
+
+priv fn draw_menubar(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x18181bu32, 1.0)), pad: ui.Insets.xy(12.0, 6.0) })
+    let title_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 14.0, face: ui.FACE_SEMIBOLD } })
+    let sub_style = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0 } })
+    v.row("menubar", ui.Box { w: .Fill, h: ui.Sizing.fixed(42.0), gap: 10.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.row("mb_left", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("app", "BloodOBS Studio", title_style)
+            v.text("ver", "OBS 33.0.1 port", sub_style)
+            v.text("coll", "Collection: ${s.ctx.collection_name}", sub_style)
+            v.text("prof", "Profile: ${s.ctx.profile_name}", sub_style)
+        }
+        v.row("mb_right", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "save", "Save Collection", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.SaveCollection)
+            ui.kit.button(mut v, "reset", "Reload Demo", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.ResetDemo)
+        }
+    }
+}
+
+priv fn draw_scenes_panel(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(8.0), border_w: 1.0, border: .Some(t.border) })
+    let head = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD } })
+    let name_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 12.0 } })
+    let sel_row = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.28)),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.36)),
+    })
+    let row = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1f1f23u32, 1.0)),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        hover_bg: .Some(ui.Color.from_rgb(0x27272cu32, 1.0)),
+    })
+    let live_style = v.style(ui.Style { color: .Some(ui.Color.srgb(248u8, 113u8, 113u8, 1.0)), font: ui.Font { size_pt: 9.0, face: ui.FACE_SEMIBOLD } })
+    let prev_style = v.style(ui.Style { color: .Some(ui.Color.srgb(125u8, 211u8, 252u8, 1.0)), font: ui.Font { size_pt: 9.0, face: ui.FACE_SEMIBOLD } })
+    v.col("scenes", ui.Box { w: .Fill, h: ui.Sizing.fixed(230.0), gap: 6.0, style: panel }) { mut v =>
+        v.row("sc_head", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("sc_title", "Scenes", head)
+            v.row("sc_btns", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "sc_add", "+", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddScene)
+                ui.kit.button(mut v, "sc_rem", "-", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.RemoveScene)
+            }
+        }
+        v.scroll("sc_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            let ix = 0
+            for sc in s.ctx.scenes {
+                if sc.is_group { continue }
+                let sid = sc.id
+                let selected = sid == s.selected_scene || sid == s.preview_scene_id()
+                let st = if selected { sel_row } else { row }
+                v.row_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween, style: st }) { mut v =>
+                    v.on_click(Msg.SelectScene(sid))
+                    v.text("nm", sc.name, name_style)
+                    v.row("badges", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        if sid == s.ctx.program_scene_id { v.text("pg", "LIVE", live_style) }
+                        if s.ctx.studio_mode && sid == s.ctx.preview_scene_id { v.text("pv", "PREVIEW", prev_style) }
+                    }
+                }
+                ix += 1
+            }
+        }
+    }
+}
+
+priv fn draw_sources_panel(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(8.0), border_w: 1.0, border: .Some(t.border) })
+    let head = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD } })
+    let name_style = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 12.0 } })
+    let sel_row = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.28)),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.accent, 0.36)),
+    })
+    let row = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1f1f23u32, 1.0)),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+        hover_bg: .Some(ui.Color.from_rgb(0x27272cu32, 1.0)),
+    })
+    let eye_on = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.10)),
+        radius: 3.0,
+        pad: ui.Insets.xy(4.0, 1.0),
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.18)),
+        color: .Some(t.text),
+        font: ui.Font { size_pt: 10.0 },
+    })
+    let eye_off = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        radius: 3.0,
+        pad: ui.Insets.xy(4.0, 1.0),
+        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.10)),
+        color: .Some(t.subtle),
+        font: ui.Font { size_pt: 10.0 },
+    })
+    let scene_id = s.dock_scene_id()
+    let items: Vec<obs.SceneItem> = match s.ctx.get_scene(scene_id) {
+        .Some(sc) => sc.items.clone(),
+        .None => Vec.new(),
+    }
+    v.col("sources", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: panel }) { mut v =>
+        v.row("sr_head", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("sr_title", "Sources", head)
+            v.row("sr_btns", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "sr_col", "+Color", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddColorSource)
+                ui.kit.button(mut v, "sr_txt", "+Text", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddTextSource)
+                ui.kit.button(mut v, "sr_pat", "+Bars", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddTestPattern)
+            }
+        }
+        v.scroll("sr_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            let n = items.len()
+            let k = 0
+            while k < n {
+                let i = n - 1 - k
+                let it = items[i]
+                let src_name = s.ctx.source_name(it.source_id)
+                let selected = it.id == s.selected_item
+                let st = if selected { sel_row } else { row }
+                let eye = if it.visible { eye_on } else { eye_off }
+                v.row_ix(k, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(Msg.SelectItem(it.id))
+                    v.button_styled("vis", if it.visible { "on" } else { "off" }, eye, Msg.ToggleItemVisible(it.id))
+                    v.text("nm", src_name, name_style)
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+priv fn draw_preview_panel(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0c0c0eu32, 1.0)),
+        radius: 6.0,
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let tag_live = v.style(ui.Style { color: .Some(ui.Color.srgb(248u8, 113u8, 113u8, 1.0)), font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD } })
+    let tag_prev = v.style(ui.Style { color: .Some(ui.Color.srgb(125u8, 211u8, 252u8, 1.0)), font: ui.Font { size_pt: 10.0, face: ui.FACE_SEMIBOLD } })
+    let label_style = v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.95)), font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD } })
+    let tag = if s.ctx.studio_mode { "PREVIEW" } else { "PROGRAM" }
+    let tag_style = if s.ctx.studio_mode { tag_prev } else { tag_live }
+    v.col("preview_panel", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: panel }) { mut v =>
+        v.stack("preview_stack", ui.Box { w: ui.Sizing.fixed(PREVIEW_W), h: ui.Sizing.fixed(PREVIEW_H) }) { mut v =>
+            v.canvas("preview_canvas", ui.Size { w: PREVIEW_W, h: PREVIEW_H }, |mut c, _| { paint_preview(s, mut c) })
+            let bw = s.ctx.video.base_width.to_f32()
+            let bh = s.ctx.video.base_height.to_f32()
+            let sx = if bw > 0.0 { PREVIEW_W / bw } else { 1.0 }
+            let sy = if bh > 0.0 { PREVIEW_H / bh } else { 1.0 }
+            v.col("tag_col", ui.Box {
+                w: ui.Sizing.fixed(PREVIEW_W),
+                h: .Hug,
+                pad: ui.Insets { left: 8.0, top: 6.0, right: 0.0, bottom: 0.0, specified: true },
+            }) { mut v =>
+                v.text("tag", tag, tag_style)
+            }
+            let lix = 0
+            for sh in s.preview {
+                if sh.label.len() == 0 { continue }
+                let px = sh.lx * sx + 6.0
+                let py = sh.ly * sy + 4.0
+                let cx = std.num.clamp(px, 0.0, PREVIEW_W - 60.0)
+                let cy = std.num.clamp(py, 0.0, PREVIEW_H - 18.0)
+                v.col_ix(lix, ui.Box {
+                    w: ui.Sizing.fixed(PREVIEW_W),
+                    h: .Hug,
+                    pad: ui.Insets { left: cx, top: cy, right: 0.0, bottom: 0.0, specified: true },
+                }) { mut v =>
+                    v.text("lbl", sh.label, label_style)
+                }
+                lix += 1
+            }
+        }
+    }
+}
+
+priv fn draw_transition_bar(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let lbl = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0, face: ui.FACE_SEMIBOLD } })
+    let active_id = s.ctx.active_transition_id
+    let dur = match s.ctx.get_transition(active_id) {
+        .Some(tr) => tr.duration().to_f32(),
+        .None => 300.0,
+    }
+    let trig_kind = if s.ctx.studio_mode { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+    v.row("transition_bar", ui.Box { w: .Fill, h: ui.Sizing.fixed(54.0), gap: 8.0, align: .Center, style: bar }) { mut v =>
+        v.text("t_lbl", "Transition", lbl)
+        for tr in s.ctx.transitions {
+            let kind = if tr.id == active_id { ui.kit.ButtonKind.Primary } else { ui.kit.ButtonKind.Secondary }
+            ui.kit.button(mut v, "tr_${tr.id}", tr.name, ui.kit.ButtonStyle { kind: kind, size: .Sm }, .Dark, Msg.SelectTransition(tr.id))
+        }
+        v.spacer("t_sp", ui.Sizing.fill(), ui.Sizing.hug())
+        ui.kit.slider(mut v, "tr_dur", "Duration (ms)", dur, ui.kit.SliderSpec { min: 50.0, max: 3000.0, step: 50.0, width: 150.0 }, .Dark, |x| Msg.SetTransitionDuration(x.round().to_i64()))
+        ui.kit.switch(mut v, "studio", "Studio Mode", s.ctx.studio_mode, Msg.ToggleStudioMode, .Dark)
+        ui.kit.button(mut v, "trig", "Transition", ui.kit.ButtonStyle { kind: trig_kind, size: .Sm }, .Dark, Msg.TriggerTransition)
+    }
+}
+
+priv fn draw_controls_bar(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style {
+        bg: .Some(t.surface),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        border_w: 1.0,
+        border: .Some(t.border),
+    })
+    let lbl = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0 } })
+    let rec_lbl = if s.ctx.recording { "Stop Recording" } else { "Start Recording" }
+    let rec_kind = if s.ctx.recording { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Primary }
+    let str_lbl = if s.ctx.streaming { "Stop Streaming" } else { "Start Streaming" }
+    let str_kind = if s.ctx.streaming { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Secondary }
+    v.row("controls", ui.Box { w: .Fill, h: ui.Sizing.fixed(52.0), gap: 8.0, align: .Center, style: bar }) { mut v =>
+        ui.kit.button(mut v, "rec", rec_lbl, ui.kit.ButtonStyle { kind: rec_kind, size: .Sm }, .Dark, Msg.ToggleRecording)
+        ui.kit.button(mut v, "strm", str_lbl, ui.kit.ButtonStyle { kind: str_kind, size: .Sm }, .Dark, Msg.ToggleStreaming)
+        if s.ctx.recording { v.text("rec_t", "REC ${format_ms(s.ctx.recording_ms)}", lbl) }
+        if s.ctx.streaming { v.text("str_t", "STREAM ${format_ms(s.ctx.streaming_ms)}", lbl) }
+        v.spacer("c_sp", ui.Sizing.fill(), ui.Sizing.hug())
+        v.text("hint", "Space: Transition  -  Studio Mode previews before going live", lbl)
+    }
+}
+
+priv fn draw_source_tab(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let lbl = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0 } })
+    let val = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 12.0 } })
+    let heading = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD } })
+    let scene_id = s.dock_scene_id()
+    let item: Option<obs.SceneItem> = match s.ctx.get_scene(scene_id) {
+        .Some(sc) => match sc.find_item(s.selected_item) {
+            .Some(it) => .Some(it),
+            .None => Option<obs.SceneItem>.None,
+        },
+        .None => Option<obs.SceneItem>.None,
+    }
+    match item {
+        .Some(it) => {
+            let src = match s.ctx.get_source(it.source_id) {
+                .Some(x) => x,
+                .None => return,
+            }
+            v.text("src_name", src.name, heading)
+            v.text("src_type", obs.source_display_name(src.source_type), lbl)
+            v.text("src_dims", "${src.width} x ${src.height} px", val)
+            let tr = it.transform
+            v.text("pos", "Position: ${round1(tr.pos.x)}, ${round1(tr.pos.y)}", val)
+            v.text("scale", "Scale: ${round2f(tr.scale.x * 100.0)}%  Rotation: ${round1(tr.rot)} deg", val)
+            v.text("crop", "Crop  L${it.crop.left} T${it.crop.top} R${it.crop.right} B${it.crop.bottom}", val)
+            ui.kit.slider(mut v, "px", "Position X", tr.pos.x, ui.kit.SliderSpec { min: 0.0, max: s.ctx.video.base_width.to_f32(), step: 1.0, width: 160.0 }, .Dark, |x| Msg.SetItemX(it.id, (x * 10.0).round().to_i64()))
+            ui.kit.slider(mut v, "py", "Position Y", tr.pos.y, ui.kit.SliderSpec { min: 0.0, max: s.ctx.video.base_height.to_f32(), step: 1.0, width: 160.0 }, .Dark, |x| Msg.SetItemY(it.id, (x * 10.0).round().to_i64()))
+            ui.kit.slider(mut v, "psc", "Scale %", tr.scale.x * 100.0, ui.kit.SliderSpec { min: 10.0, max: 400.0, step: 1.0, width: 160.0 }, .Dark, |x| Msg.SetItemScale(it.id, x.round().to_i64()))
+            ui.kit.slider(mut v, "prot", "Rotation", tr.rot, ui.kit.SliderSpec { min: -180.0, max: 180.0, step: 1.0, width: 160.0 }, .Dark, |x| Msg.SetItemRotation(it.id, x.round().to_i64()))
+            v.row("row_toggles", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                ui.kit.switch_compact(mut v, "vis", "Visible", it.visible, Msg.ToggleItemVisible(it.id), .Dark)
+                ui.kit.switch_compact(mut v, "lock", "Locked", it.locked, Msg.ToggleItemLocked(it.id), .Dark)
+            }
+            v.row("row_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "up", "Move Up", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.MoveItemUp(it.id))
+                ui.kit.button(mut v, "down", "Move Down", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.MoveItemDown(it.id))
+                ui.kit.button(mut v, "rm", "Remove", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, .Dark, Msg.RemoveItem(it.id))
+            }
+            v.text("blend", "Blend: ${obs.blending_type_name(it.blend_type)}  -  Scale filter: ${obs.scale_type_name(it.scale_filter)}", lbl)
+        },
+        .None => {
+            v.text("no_sel", "Select a source in the Sources dock to edit its transform.", lbl)
+            v.text("no_sel2", "Scene: ${s.ctx.source_name(scene_id)}", lbl)
+        },
+    }
+}
+
+priv fn draw_filters_tab(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let lbl = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0 } })
+    let heading = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 13.0, face: ui.FACE_SEMIBOLD } })
+    let src_id = s.selected_source
+    let src = match s.ctx.get_source(src_id) {
+        .Some(x) => x,
+        .None => {
+            v.text("flt_none_src", "Select a source to manage its filters.", lbl)
+            return
+        },
+    }
+    v.text("flt_head", "Filters - ${src.name}", heading)
+    let filters = src.filters.clone()
+    if filters.len() == 0 {
+        v.text("flt_none", "No filters yet.", lbl)
+    }
+    for f in filters {
+        v.row("f_${f.id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            ui.kit.switch_compact(mut v, "en", f.name, f.enabled, Msg.ToggleFilter(src_id, f.id), .Dark)
+            ui.kit.button(mut v, "rm", "x", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.RemoveFilter(src_id, f.id))
+        }
+        v.text("ft_${f.id}", obs.filter_display_name(f.filter_type), lbl)
+    }
+    v.text("add_lbl", "Add filter:", lbl)
+    v.row("add_row1", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "af0", "Crop", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddFilter(src_id, 0))
+        ui.kit.button(mut v, "af1", "Color", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddFilter(src_id, 1))
+        ui.kit.button(mut v, "af2", "Chroma", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddFilter(src_id, 2))
+    }
+    v.row("add_row2", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "af3", "Sharpen", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddFilter(src_id, 3))
+        ui.kit.button(mut v, "af4", "Gain", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, Msg.AddFilter(src_id, 4))
+    }
+}
+
+priv fn draw_audio_tab(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let lbl = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0 } })
+    let val = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 12.0 } })
+    let card = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1f1f23u32, 1.0)),
+        radius: 5.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let ids: Vec<u64> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let mutes: Vec<bool> = Vec.new()
+    let vols: Vec<f32> = Vec.new()
+    let n = s.ctx.sources.len()
+    let ai: u64 = 0
+    while ai < n {
+        if s.ctx.sources[ai].has_audio() {
+            ids.push(s.ctx.sources[ai].id)
+            names.push(s.ctx.sources[ai].name.clone())
+            mutes.push(s.ctx.sources[ai].muted)
+            vols.push(s.ctx.sources[ai].volume_db.clamp(-60.0, 0.0))
+        }
+        ai += 1
+    }
+    if ids.len() == 0 {
+        v.text("no_audio", "No audio sources in this collection.", lbl)
+    }
+    let k: u64 = 0
+    while k < ids.len() {
+        let sid = ids[k]
+        let sname = names[k].clone()
+        let muted = mutes[k]
+        let vol = vols[k]
+        let mute_lbl = if muted { "Unmute" } else { "Mute" }
+        let mute_kind = if muted { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Secondary }
+        v.col("aud_${sid}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card }) { mut v =>
+            v.row("ah", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("an", sname, val)
+                ui.kit.button(mut v, "mute", mute_lbl, ui.kit.ButtonStyle { kind: mute_kind, size: .Sm }, .Dark, Msg.ToggleMute(sid))
+            }
+            ui.kit.slider(mut v, "vol", "Volume (dB)", vol, ui.kit.SliderSpec { min: -60.0, max: 0.0, step: 1.0, width: 150.0 }, .Dark, |x| Msg.SetVolume(sid, (x * 10.0).round().to_i64()))
+            if muted { v.text("mu", "Muted", lbl) }
+        }
+        k += 1
+    }
+}
+
+priv fn draw_right_dock(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(8.0), border_w: 1.0, border: .Some(t.border) })
+    let tabs: [str; 3] = ["Source", "Filters", "Audio"]
+    v.col("right_panel", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        ui.kit.tabs(mut v, "tabs", tabs, s.tab, ui.kit.TabVariant.Underline, .Dark, |i| Msg.SelectTab(i))
+        if s.tab == 0 {
+            draw_source_tab(s, mut v)
+        } else if s.tab == 1 {
+            draw_filters_tab(s, mut v)
+        } else {
+            draw_audio_tab(s, mut v)
+        }
+    }
+}
+
+priv fn draw_status_bar(s: StudioState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x141417u32, 1.0)), pad: ui.Insets.xy(12.0, 4.0) })
+    let txt = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 11.0 } })
+    let fps = obs.fps_value(s.ctx.video.fps_num, s.ctx.video.fps_den)
+    v.row("status", ui.Box { w: .Fill, h: ui.Sizing.fixed(28.0), gap: 10.0, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
+        v.text("msg", s.status, txt)
+        v.text("info", "${s.ctx.video.base_width}x${s.ctx.video.base_height} @ ${round2f(fps)} fps  -  ${s.ctx.audio.sample_rate} Hz  -  ${s.ctx.sources.len()} sources  -  ${s.ctx.scenes.len()} scenes", txt)
+    }
+}
+
+pub fn draw_studio(s: StudioState, mut v: ui.View<Msg>) {
+    let root_style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101013u32, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: root_style }) { mut v =>
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.TriggerTransition)
+        draw_menubar(s, mut v)
+        v.row("main", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(8.0) }) { mut v =>
+            v.col("left", ui.Box { w: ui.Sizing.fixed(248.0), h: .Fill, gap: 8.0 }) { mut v =>
+                draw_scenes_panel(s, mut v)
+                draw_sources_panel(s, mut v)
+            }
+            v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                draw_preview_panel(s, mut v)
+                draw_transition_bar(s, mut v)
+                draw_controls_bar(s, mut v)
+            }
+            v.col("right", ui.Box { w: ui.Sizing.fixed(324.0), h: .Fill, gap: 0.0 }) { mut v =>
+                draw_right_dock(s, mut v)
+            }
+        }
+        draw_status_bar(s, mut v)
+    }
+}
+
+pub fn run_studio() -> u8 needs { ui.WindowHost, std.sys.Fs } {
+    ui.app.run("BloodOBS Studio", 1380.0, 880.0, StudioState.new(), |s, mut v| draw_studio(s, mut v), |mut s, move msg, mut cmds| on_studio(mut s, move msg, mut cmds))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "studio state preview covers the demo scene items" {
+    let st = StudioState.new()
+    assert st.initialized
+    assert st.selected_scene == st.ctx.program_scene_id
+    assert st.preview_scene_id() == st.ctx.program_scene_id
+    // Backdrop, SMPTE bars, Title, Subtitle are visible video items; the tone has no video.
+    assert st.preview.len() == 4
+    // The title label carries the text source content.
+    let found_title = false
+    for sh in st.preview {
+        if sh.label == "BloodOBS Studio" { found_title = true }
+    }
+    assert found_title
+    // The SMPTE bars quad sits in the lower right area.
+    let bars = st.preview[1]
+    assert bars.x0 > 1000.0 && bars.y0 > 500.0
+    // Dock scene defaults to the selected scene.
+    assert st.dock_scene_id() == st.ctx.program_scene_id
+}
+
+test "studio state messages edit scenes, sources, filters and audio" {
+    provide { std.sys.MemFs() } {
+        let s = StudioState.new()
+        let cmds = ui.Cmds.new<Msg>()
+        let main_id = s.ctx.program_scene_id
+        let count0 = s.ctx.sources.len()
+        // Add a color source to the current scene.
+        on_studio(mut s, Msg.AddColorSource, mut cmds)
+        assert s.ctx.sources.len() == count0 + 1
+        assert s.selected_item != 0 && s.selected_source != 0
+        assert s.preview.len() == 5
+        // Move it, scale it, rotate it.
+        let iid = s.selected_item
+        on_studio(mut s, Msg.SetItemX(iid, 1000), mut cmds)
+        on_studio(mut s, Msg.SetItemY(iid, 800), mut cmds)
+        on_studio(mut s, Msg.SetItemScale(iid, 50), mut cmds)
+        on_studio(mut s, Msg.SetItemRotation(iid, 30), mut cmds)
+        let sc = s.ctx.get_scene(main_id) ?? obs.Scene.new(0, "")
+        let it = sc.find_item(iid) ?? obs.SceneItem {}
+        assert (it.transform.pos.x - 100.0).abs() < 0.01 && (it.transform.pos.y - 80.0).abs() < 0.01
+        assert (it.transform.scale.x - 0.5).abs() < 0.001 && (it.transform.rot - 30.0).abs() < 0.01
+        // Hide it, then show it again.
+        on_studio(mut s, Msg.ToggleItemVisible(iid), mut cmds)
+        assert s.preview.len() == 4
+        on_studio(mut s, Msg.ToggleItemVisible(iid), mut cmds)
+        assert s.preview.len() == 5
+        // Add and toggle a filter on the selected source.
+        let sid = s.selected_source
+        on_studio(mut s, Msg.AddFilter(sid, 0), mut cmds)
+        let src = s.ctx.get_source(sid) ?? obs.Source.new(0, "", "")
+        assert src.filters.len() == 1 && src.filters[0].filter_type == "crop_filter"
+        let fid = src.filters[0].id
+        on_studio(mut s, Msg.ToggleFilter(sid, fid), mut cmds)
+        let src2 = s.ctx.get_source(sid) ?? obs.Source.new(0, "", "")
+        assert !src2.filters[0].enabled
+        on_studio(mut s, Msg.RemoveFilter(sid, fid), mut cmds)
+        let src3 = s.ctx.get_source(sid) ?? obs.Source.new(0, "", "")
+        assert src3.filters.len() == 0
+        // Remove the selected item.
+        on_studio(mut s, Msg.RemoveItem(iid), mut cmds)
+        assert s.preview.len() == 4 && s.selected_item == 0
+        // Add a scene and remove it again.
+        let scenes0 = s.ctx.scenes.len()
+        on_studio(mut s, Msg.AddScene, mut cmds)
+        assert s.ctx.scenes.len() == scenes0 + 1
+        on_studio(mut s, Msg.RemoveScene, mut cmds)
+        assert s.ctx.scenes.len() == scenes0
+        // Audio: mute and volume on the tone source.
+        let tone_id = s.ctx.find_source_by_name("Tone 440Hz") ?? 0
+        assert tone_id > 0
+        on_studio(mut s, Msg.ToggleMute(tone_id), mut cmds)
+        let tone = s.ctx.get_source(tone_id) ?? obs.Source.new(0, "", "")
+        assert tone.muted
+        on_studio(mut s, Msg.SetVolume(tone_id, -120), mut cmds)
+        let tone2 = s.ctx.get_source(tone_id) ?? obs.Source.new(0, "", "")
+        assert (tone2.volume_db + 12.0).abs() < 0.01
+        // Studio mode, transition selection and duration.
+        on_studio(mut s, Msg.ToggleStudioMode, mut cmds)
+        assert s.ctx.studio_mode
+        let wipe = s.ctx.find_transition_by_name("Wipe") ?? 0
+        assert wipe > 0
+        on_studio(mut s, Msg.SelectTransition(wipe), mut cmds)
+        assert s.ctx.active_transition_id == wipe
+        on_studio(mut s, Msg.SetTransitionDuration(750), mut cmds)
+        let tr = s.ctx.get_transition(wipe) ?? obs.Transition {}
+        assert tr.duration_ms == 750
+        // Select the Intro scene as preview target, then trigger the transition.
+        let intro = s.ctx.find_scene_by_name("Intro") ?? 0
+        on_studio(mut s, Msg.SelectScene(intro), mut cmds)
+        assert s.ctx.preview_scene_id == intro && s.ctx.program_scene_id == main_id
+        assert s.preview.len() == 2
+        on_studio(mut s, Msg.TriggerTransition, mut cmds)
+        assert s.ctx.transition_active
+        // Tick advances the transition to completion and swaps the program scene.
+        let i: u64 = 0
+        while i < 40 && s.ctx.transition_active {
+            on_studio(mut s, Msg.Tick, mut cmds)
+            i += 1
+        }
+        assert !s.ctx.transition_active && s.ctx.program_scene_id == intro
+        // Recording state toggles (no frame pushed in this test).
+        on_studio(mut s, Msg.ToggleRecording, mut cmds)
+        assert s.ctx.recording && s.rec is .Some(_)
+        on_studio(mut s, Msg.ToggleRecording, mut cmds)
+        assert !s.ctx.recording && s.rec is .None
+        // Save collection and profile.
+        on_studio(mut s, Msg.SaveCollection, mut cmds)
+        let exists = std.sys.Fs.exists("collection.json") catch { std.sys.IoError { .. } => false }
+        assert exists
+        // Reset reloads the demo collection.
+        on_studio(mut s, Msg.ResetDemo, mut cmds)
+        assert s.ctx.program_scene_id != 0 && !s.ctx.studio_mode
+    }
+}
+
+test "studio item actions target the dock scene when item ids overlap" {
+    provide { std.sys.MemFs() } {
+        let s = StudioState.new()
+        let cmds = ui.Cmds.new<Msg>()
+        let main_id = s.ctx.program_scene_id
+        let intro = s.ctx.find_scene_by_name("Intro") ?? 0
+        assert intro != 0
+        let main_sc0 = s.ctx.get_scene(main_id) ?? obs.Scene.new(0, "")
+        let intro_sc0 = s.ctx.get_scene(intro) ?? obs.Scene.new(0, "")
+        assert main_sc0.items.len() > 0 && intro_sc0.items.len() > 0
+        let iid = intro_sc0.items[0].id
+        assert main_sc0.items[0].id == iid
+        on_studio(mut s, Msg.ToggleStudioMode, mut cmds)
+        on_studio(mut s, Msg.SelectScene(intro), mut cmds)
+        let before_main = main_sc0.items[0].visible
+        let before_intro = intro_sc0.items[0].visible
+        on_studio(mut s, Msg.ToggleItemVisible(iid), mut cmds)
+        let main_sc1 = s.ctx.get_scene(main_id) ?? obs.Scene.new(0, "")
+        let intro_sc1 = s.ctx.get_scene(intro) ?? obs.Scene.new(0, "")
+        assert main_sc1.items[0].visible == before_main
+        assert intro_sc1.items[0].visible != before_intro
+    }
+}
+
+test "studio reset demo finalizes an active recording" {
+    provide { std.sys.MemFs() } {
+        let s = StudioState.new()
+        let cmds = ui.Cmds.new<Msg>()
+        let v = s.ctx.video.clone()
+        v.base_width = 64
+        v.base_height = 36
+        v.output_width = 64
+        v.output_height = 36
+        v.fps_num = 30
+        s.ctx.set_video_settings(v)
+        on_studio(mut s, Msg.ToggleRecording, mut cmds)
+        assert s.ctx.recording && s.rec is .Some(_)
+        on_studio(mut s, Msg.Tick, mut cmds)
+        match s.rec {
+            .Some(r) => {
+                assert r.frames == 1 && r.audio_frames == 1600
+                let v_ms = r.frames * r.fps_den.to_u64() * 1000 / r.fps_num.to_u64()
+                let a_ms = r.audio_frames * 1000 / r.sample_rate.to_u64()
+                assert v_ms == a_ms
+            },
+            .None => { assert false },
+        }
+        on_studio(mut s, Msg.ResetDemo, mut cmds)
+        assert !s.ctx.recording && s.rec is .None
+        let exists = std.sys.Fs.exists("recordings/bloodobs_001.mp4") catch { std.sys.IoError { .. } => false }
+        assert exists
+    }
+}
+
+test "studio UI draws headless at window size" {
+    provide { std.sys.MemFs() } {
+        let s = StudioState.new()
+        let w = ui.Scene.open<Msg>(64, 1380.0, 880.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_studio)
+        assert s.preview.len() == 4
+        // Switch to the Filters tab and Audio tab and redraw.
+        let cmds = ui.Cmds.new<Msg>()
+        let s2 = StudioState.new()
+        on_studio(mut s2, Msg.SelectTab(1), mut cmds)
+        let _ = w.step_with(s2, mut sh, ui.OutlineText {}, draw_studio)
+        let s3 = StudioState.new()
+        on_studio(mut s3, Msg.SelectTab(2), mut cmds)
+        let _ = w.step_with(s3, mut sh, ui.OutlineText {}, draw_studio)
+    }
+}

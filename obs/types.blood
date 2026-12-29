@@ -1,0 +1,696 @@
+/// Core OBS types: enums, flags and configuration structs.
+/// Mirrors libobs/obs.h, libobs/obs-defs.h, libobs/obs-source.h,
+/// libobs/obs-encoder.h, libobs/obs-output.h and media-io/*.h.
+namespace obs
+
+/// Used for changing the order of items (filters in a source, items in a scene).
+@derive(Copy, Eq, Show)
+pub enum OrderMovement {
+    Up
+    Down
+    Top
+    Bottom
+}
+
+/// How a scene item scales to its bounds.
+@derive(Copy, Eq, Show)
+pub enum ScaleType {
+    Disable
+    Point
+    Bicubic
+    Bilinear
+    Lanczos
+    Area
+}
+
+/// Blending method for scene items and filters.
+@derive(Copy, Eq, Show)
+pub enum BlendingMethod {
+    Default
+    SrgbOff
+}
+
+/// Blend modes for scene items.
+@derive(Copy, Eq, Show)
+pub enum BlendingType {
+    Normal
+    Additive
+    Subtract
+    Screen
+    Multiply
+    Lighten
+    Darken
+}
+
+/// How scene item bounds are applied.
+@derive(Copy, Eq, Show)
+pub enum BoundsType {
+    None
+    Stretch
+    ScaleInner
+    ScaleOuter
+    ScaleToWidth
+    ScaleToHeight
+    MaxOnly
+}
+
+/// Kind of a registered source type.
+@derive(Copy, Eq, Show)
+pub enum SourceType {
+    Input
+    Filter
+    Transition
+}
+
+/// Module/plugin load state (obs_module_load_state).
+@derive(Copy, Eq, Show)
+pub enum ModuleLoadState {
+    Invalid
+    Enabled
+    Missing
+    Disabled
+    DisabledSafe
+    FailedToOpen
+    FailedToInitialize
+}
+
+/// Runtime module type.
+@derive(Copy, Eq, Show)
+pub enum RuntimeModuleType {
+    Undefined
+    Core
+    Plugin
+    LegacyPlugin
+}
+
+/// Pixel formats (enum video_format). Canonical internal frames are RGBA.
+@derive(Copy, Eq, Show)
+pub enum VideoFormat {
+    None
+    I420
+    NV12
+    YVYU
+    YUY2
+    UYVY
+    RGBA
+    BGRA
+    BGRX
+    Y800
+    I444
+    BGR3
+    I422
+    I40A
+    I42A
+    YUVA
+    AYUV
+    I010
+    P010
+    I210
+    I412
+    YA2L
+    P216
+    P416
+    V210
+    R10L
+}
+
+/// Transfer characteristics (enum video_trc).
+@derive(Copy, Eq, Show)
+pub enum VideoTrc {
+    Default
+    Srgb
+    Pq
+    Hlg
+}
+
+/// YUV colorspaces (enum video_colorspace).
+@derive(Copy, Eq, Show)
+pub enum VideoColorspace {
+    Default
+    Cs601
+    Cs709
+    Srgb
+    Cs2100Pq
+    Cs2100Hlg
+}
+
+/// YUV range (enum video_range_type).
+@derive(Copy, Eq, Show)
+pub enum VideoRange {
+    Default
+    Partial
+    Full
+}
+
+/// Audio sample formats (enum audio_format).
+@derive(Copy, Eq, Show)
+pub enum AudioFormat {
+    Unknown
+    U8Bit
+    S16Bit
+    S32Bit
+    Float
+    U8BitPlanar
+    S16BitPlanar
+    S32BitPlanar
+    FloatPlanar
+}
+
+/// Speaker layouts (enum speaker_layout).
+@derive(Copy, Eq, Show)
+pub enum SpeakerLayout {
+    Unknown
+    Mono
+    Stereo
+    Point2_1
+    Point4_0
+    Point4_1
+    Point5_1
+    Point7_1
+}
+
+/// Audio monitoring modes.
+@derive(Copy, Eq, Show)
+pub enum MonitorType {
+    None
+    MonitorOnly
+    MonitorAndOutput
+}
+
+/// Waveform for synthesized audio sources.
+@derive(Copy, Eq, Show)
+pub enum Waveform {
+    Sine
+    Square
+    Triangle
+    Saw
+    Noise
+}
+
+/// Test pattern kinds for the built-in test pattern source.
+@derive(Copy, Eq, Show)
+pub enum PatternKind {
+    SmpteBars
+    Checkerboard
+    Gradient
+    Noise
+    ColorBars
+}
+
+/// Capture source modes.
+@derive(Copy, Eq, Show)
+pub enum CaptureMode {
+    Display
+    Window
+    Game
+    None
+}
+
+/// Text horizontal alignment.
+@derive(Copy, Eq, Show)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+}
+
+/// Text vertical alignment.
+@derive(Copy, Eq, Show)
+pub enum TextVAlign {
+    Top
+    Center
+    Bottom
+}
+
+/// Video source flags (OBS_SOURCE_*).
+pub const SOURCE_VIDEO: u32 = 1 << 0
+pub const SOURCE_AUDIO: u32 = 1 << 1
+pub const SOURCE_ASYNC: u32 = 1 << 2
+pub const SOURCE_ASYNC_VIDEO: u32 = SOURCE_ASYNC | SOURCE_VIDEO
+pub const SOURCE_CUSTOM_DRAW: u32 = 1 << 3
+pub const SOURCE_INTERACTION: u32 = 1 << 5
+pub const SOURCE_COMPOSITE: u32 = 1 << 6
+pub const SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7
+pub const SOURCE_DEPRECATED: u32 = 1 << 8
+pub const SOURCE_DO_NOT_SELF_MONITOR: u32 = 1 << 9
+pub const SOURCE_CAP_DISABLED: u32 = 1 << 10
+pub const SOURCE_MONITOR_BY_DEFAULT: u32 = 1 << 11
+pub const SOURCE_SUBMIX: u32 = 1 << 12
+pub const SOURCE_CONTROLLABLE_MEDIA: u32 = 1 << 13
+pub const SOURCE_CEA_708: u32 = 1 << 14
+pub const SOURCE_SRGB: u32 = 1 << 15
+pub const SOURCE_CAP_DONT_SHOW_PROPERTIES: u32 = 1 << 16
+pub const SOURCE_REQUIRES_CANVAS: u32 = 1 << 17
+
+/// Output flags (OBS_OUTPUT_*).
+pub const OUTPUT_VIDEO: u32 = 1 << 0
+pub const OUTPUT_AUDIO: u32 = 1 << 1
+pub const OUTPUT_AV: u32 = OUTPUT_VIDEO | OUTPUT_AUDIO
+pub const OUTPUT_ENCODED: u32 = 1 << 2
+pub const OUTPUT_MULTI_TRACK: u32 = 1 << 3
+pub const OUTPUT_SERVICE: u32 = 1 << 4
+pub const OUTPUT_ENCODED_AUDIO: u32 = 1 << 5
+pub const OUTPUT_ENCODED_VIDEO: u32 = 1 << 6
+pub const OUTPUT_DEPRECATED: u32 = 1 << 7
+pub const OUTPUT_PROTOCOL: u32 = 1 << 8
+
+/// Encoder capabilities (OBS_ENCODER_CAP_*).
+pub const ENCODER_CAP_DEPRECATED: u32 = 1 << 0
+pub const ENCODER_CAP_PASS_TEXTURE: u32 = 1 << 1
+pub const ENCODER_CAP_DYN_BITRATE: u32 = 1 << 2
+pub const ENCODER_CAP_INTERNAL: u32 = 1 << 3
+
+/// Maximum number of audio mixes/channels/tracks (media-io/audio-io.h).
+pub const MAX_AUDIO_MIXES: u64 = 6
+pub const MAX_AUDIO_CHANNELS: u64 = 8
+pub const AUDIO_OUTPUT_FRAMES: u64 = 1024
+pub const MAX_AV_PLANES: u64 = 8
+
+/// Version reported by the BloodOBS core (tracks the OBS Studio port target).
+pub const OBS_VERSION: str = "33.0.1"
+pub const OBS_VERSION_STRING: str = "33.0.1-bloodobs-0.1.0"
+
+/// A 2D point/vector (vec2).
+@derive(Copy, Show)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+
+/// Scene item transform (obs_transform_info).
+@derive(Copy, Show)
+pub struct TransformInfo {
+    pub pos: Vec2 = Vec2 {}
+    pub rot: f32 = 0.0
+    pub scale: Vec2 = Vec2 { x: 1.0, y: 1.0 }
+    pub alignment: u32 = 0
+    pub bounds_type: BoundsType = .None
+    pub bounds_alignment: u32 = 0
+    pub bounds: Vec2 = Vec2 {}
+    pub crop_to_bounds: bool = false
+}
+
+/// Video initialization structure (obs_video_info).
+@derive(Copy, Show)
+pub struct VideoInfo {
+    pub fps_num: u32 = 60
+    pub fps_den: u32 = 1
+    pub base_width: u32 = 1920
+    pub base_height: u32 = 1080
+    pub output_width: u32 = 1920
+    pub output_height: u32 = 1080
+    pub output_format: VideoFormat = .NV12
+    pub adapter: u32 = 0
+    pub gpu_conversion: bool = true
+    pub colorspace: VideoColorspace = .Cs709
+    pub range: VideoRange = .Partial
+    pub scale_type: ScaleType = .Bicubic
+}
+
+/// Audio initialization structure (obs_audio_info).
+@derive(Copy, Show)
+pub struct AudioInfo {
+    pub samples_per_sec: u32 = 48000
+    pub speakers: SpeakerLayout = .Stereo
+}
+
+/// Integer rectangle (struct obs_sceneitem_crop / bounds helpers).
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: u32 = 0
+    pub h: u32 = 0
+}
+
+/// Crop margins for a scene item (obs_sceneitem_crop).
+@derive(Copy, Eq, Show)
+pub struct Crop {
+    pub left: u32 = 0
+    pub top: u32 = 0
+    pub right: u32 = 0
+    pub bottom: u32 = 0
+}
+
+/// Default video info matching OBS Studio defaults (1080p60 NV12, BT.709 partial).
+pub fn default_video_info() -> VideoInfo { VideoInfo {} }
+
+/// Default audio info matching OBS Studio defaults (48 kHz stereo).
+pub fn default_audio_info() -> AudioInfo { AudioInfo {} }
+
+/// Number of channels for a speaker layout (get_audio_channels).
+pub fn speaker_channels(speakers: SpeakerLayout) -> u32 {
+    match speakers {
+        .Unknown => 0,
+        .Mono => 1,
+        .Stereo => 2,
+        .Point2_1 => 3,
+        .Point4_0 => 4,
+        .Point4_1 => 5,
+        .Point5_1 => 6,
+        .Point7_1 => 8,
+    }
+}
+
+pub fn speakers_from_channels(channels: u32) -> SpeakerLayout {
+    match channels {
+        1 => .Mono,
+        2 => .Stereo,
+        3 => .Point2_1,
+        4 => .Point4_0,
+        5 => .Point4_1,
+        6 => .Point5_1,
+        8 => .Point7_1,
+        _ => .Unknown,
+    }
+}
+
+/// Number of planes for a video format (0 for unknown).
+pub fn video_format_planes(format: VideoFormat) -> u32 {
+    match format {
+        .None => 0,
+        .I420 => 3,
+        .NV12 => 2,
+        .YVYU => 1,
+        .YUY2 => 1,
+        .UYVY => 1,
+        .RGBA => 1,
+        .BGRA => 1,
+        .BGRX => 1,
+        .Y800 => 1,
+        .I444 => 3,
+        .BGR3 => 1,
+        .I422 => 3,
+        .I40A => 4,
+        .I42A => 4,
+        .YUVA => 4,
+        .AYUV => 1,
+        .I010 => 3,
+        .P010 => 2,
+        .I210 => 3,
+        .I412 => 3,
+        .YA2L => 4,
+        .P216 => 2,
+        .P416 => 2,
+        .V210 => 1,
+        .R10L => 1,
+    }
+}
+
+/// Whether a video format carries an alpha channel.
+pub fn video_format_has_alpha(format: VideoFormat) -> bool {
+    match format {
+        .RGBA | .BGRA | .I40A | .I42A | .YUVA | .AYUV | .YA2L => true,
+        _ => false,
+    }
+}
+
+/// Whether a video format is a YUV format.
+pub fn video_format_is_yuv(format: VideoFormat) -> bool {
+    match format {
+        .I420 | .NV12 | .YVYU | .YUY2 | .UYVY | .Y800 | .I444 | .I422 | .I40A | .I42A
+        | .YUVA | .AYUV | .I010 | .P010 | .I210 | .I412 | .YA2L | .P216 | .P416 | .V210 => true,
+        _ => false,
+    }
+}
+
+/// Canonical OBS format name (`"RGBA"`, `"NV12"`, ...).
+pub fn video_format_name(format: VideoFormat) -> str {
+    match format {
+        .None => "NONE",
+        .I420 => "I420",
+        .NV12 => "NV12",
+        .YVYU => "YVYU",
+        .YUY2 => "YUY2",
+        .UYVY => "UYVY",
+        .RGBA => "RGBA",
+        .BGRA => "BGRA",
+        .BGRX => "BGRX",
+        .Y800 => "Y800",
+        .I444 => "I444",
+        .BGR3 => "BGR3",
+        .I422 => "I422",
+        .I40A => "I40A",
+        .I42A => "I42A",
+        .YUVA => "YUVA",
+        .AYUV => "AYUV",
+        .I010 => "I010",
+        .P010 => "P010",
+        .I210 => "I210",
+        .I412 => "I412",
+        .YA2L => "YA2L",
+        .P216 => "P216",
+        .P416 => "P416",
+        .V210 => "V210",
+        .R10L => "R10L",
+    }
+}
+
+/// Parse an OBS video format name; `.None` when unknown.
+pub fn video_format_from_name(name: str) -> VideoFormat {
+    match name {
+        "I420" => .I420,
+        "NV12" => .NV12,
+        "YVYU" => .YVYU,
+        "YUY2" => .YUY2,
+        "UYVY" => .UYVY,
+        "RGBA" => .RGBA,
+        "BGRA" => .BGRA,
+        "BGRX" => .BGRX,
+        "Y800" => .Y800,
+        "I444" => .I444,
+        "BGR3" => .BGR3,
+        "I422" => .I422,
+        "I40A" => .I40A,
+        "I42A" => .I42A,
+        "YUVA" => .YUVA,
+        "AYUV" => .AYUV,
+        "I010" => .I010,
+        "P010" => .P010,
+        "I210" => .I210,
+        "I412" => .I412,
+        "YA2L" => .YA2L,
+        "P216" => .P216,
+        "P416" => .P416,
+        "V210" => .V210,
+        "R10L" => .R10L,
+        _ => .None,
+    }
+}
+
+pub fn colorspace_name(cs: VideoColorspace) -> str {
+    match cs {
+        .Default => "Default",
+        .Cs601 => "601",
+        .Cs709 => "709",
+        .Srgb => "sRGB",
+        .Cs2100Pq => "2100PQ",
+        .Cs2100Hlg => "2100HLG",
+    }
+}
+
+pub fn range_name(range: VideoRange) -> str {
+    match range {
+        .Default => "Default",
+        .Partial => "Partial",
+        .Full => "Full",
+    }
+}
+
+pub fn scale_type_name(s: ScaleType) -> str {
+    match s {
+        .Disable => "disable",
+        .Point => "point",
+        .Bicubic => "bicubic",
+        .Bilinear => "bilinear",
+        .Lanczos => "lanczos",
+        .Area => "area",
+    }
+}
+
+pub fn scale_type_from_name(name: str) -> ScaleType {
+    match name {
+        "disable" => .Disable,
+        "point" => .Point,
+        "bicubic" => .Bicubic,
+        "bilinear" => .Bilinear,
+        "lanczos" => .Lanczos,
+        "area" => .Area,
+        _ => .Bilinear,
+    }
+}
+
+pub fn blending_type_name(b: BlendingType) -> str {
+    match b {
+        .Normal => "normal",
+        .Additive => "additive",
+        .Subtract => "subtract",
+        .Screen => "screen",
+        .Multiply => "multiply",
+        .Lighten => "lighten",
+        .Darken => "darken",
+    }
+}
+
+pub fn blending_type_from_name(name: str) -> BlendingType {
+    match name {
+        "additive" => .Additive,
+        "subtract" => .Subtract,
+        "screen" => .Screen,
+        "multiply" => .Multiply,
+        "lighten" => .Lighten,
+        "darken" => .Darken,
+        _ => .Normal,
+    }
+}
+
+pub fn bounds_type_name(b: BoundsType) -> str {
+    match b {
+        .None => "none",
+        .Stretch => "stretch",
+        .ScaleInner => "scale_inner",
+        .ScaleOuter => "scale_outer",
+        .ScaleToWidth => "scale_to_width",
+        .ScaleToHeight => "scale_to_height",
+        .MaxOnly => "max_only",
+    }
+}
+
+pub fn bounds_type_from_name(name: str) -> BoundsType {
+    match name {
+        "stretch" => .Stretch,
+        "scale_inner" => .ScaleInner,
+        "scale_outer" => .ScaleOuter,
+        "scale_to_width" => .ScaleToWidth,
+        "scale_to_height" => .ScaleToHeight,
+        "max_only" => .MaxOnly,
+        _ => .None,
+    }
+}
+
+pub fn order_movement_name(m: OrderMovement) -> str {
+    match m {
+        .Up => "up",
+        .Down => "down",
+        .Top => "top",
+        .Bottom => "bottom",
+    }
+}
+
+pub fn audio_format_name(f: AudioFormat) -> str {
+    match f {
+        .Unknown => "unknown",
+        .U8Bit => "u8",
+        .S16Bit => "s16",
+        .S32Bit => "s32",
+        .Float => "f32",
+        .U8BitPlanar => "u8p",
+        .S16BitPlanar => "s16p",
+        .S32BitPlanar => "s32p",
+        .FloatPlanar => "f32p",
+    }
+}
+
+pub fn audio_format_is_planar(f: AudioFormat) -> bool {
+    match f {
+        .U8BitPlanar | .S16BitPlanar | .S32BitPlanar | .FloatPlanar => true,
+        _ => false,
+    }
+}
+
+pub fn waveform_name(w: Waveform) -> str {
+    match w {
+        .Sine => "sine",
+        .Square => "square",
+        .Triangle => "triangle",
+        .Saw => "saw",
+        .Noise => "noise",
+    }
+}
+
+pub fn waveform_from_name(name: str) -> Waveform {
+    match name {
+        "square" => .Square,
+        "triangle" => .Triangle,
+        "saw" => .Saw,
+        "noise" => .Noise,
+        _ => .Sine,
+    }
+}
+
+pub fn pattern_name(p: PatternKind) -> str {
+    match p {
+        .SmpteBars => "smpte_bars",
+        .Checkerboard => "checkerboard",
+        .Gradient => "gradient",
+        .Noise => "noise",
+        .ColorBars => "color_bars",
+    }
+}
+
+pub fn pattern_from_name(name: str) -> PatternKind {
+    match name {
+        "checkerboard" => .Checkerboard,
+        "gradient" => .Gradient,
+        "noise" => .Noise,
+        "color_bars" => .ColorBars,
+        _ => .SmpteBars,
+    }
+}
+
+/// Pack RGBA bytes into an OBS color word (0xAABBGGRR, as used by obs_data colors).
+pub fn rgba_to_abgr(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    a.to_u32() << 24 | b.to_u32() << 16 | g.to_u32() << 8 | r.to_u32()
+}
+
+/// Unpack an OBS color word (0xAABBGGRR) into (r, g, b, a).
+pub fn abgr_to_rgba(color: u32) -> (u8, u8, u8, u8) {
+    (color.to_u8(), (color >> 8).to_u8(), (color >> 16).to_u8(), (color >> 24).to_u8())
+}
+
+/// Unpack 0xRRGGBBAA (HTML-style) into (r, g, b, a).
+pub fn hex_to_rgba(color: u32) -> (u8, u8, u8, u8) {
+    ((color >> 24).to_u8(), (color >> 16).to_u8(), (color >> 8).to_u8(), color.to_u8())
+}
+
+test "speaker channel counts match OBS" {
+    assert speaker_channels(.Mono) == 1
+    assert speaker_channels(.Stereo) == 2
+    assert speaker_channels(.Point2_1) == 3
+    assert speaker_channels(.Point5_1) == 6
+    assert speaker_channels(.Point7_1) == 8
+    assert speakers_from_channels(6) == .Point5_1
+}
+
+test "video format properties and round trip" {
+    assert video_format_planes(.I420) == 3
+    assert video_format_planes(.NV12) == 2
+    assert video_format_planes(.RGBA) == 1
+    assert video_format_has_alpha(.BGRA)
+    assert !video_format_has_alpha(.NV12)
+    assert video_format_is_yuv(.NV12)
+    assert !video_format_is_yuv(.RGBA)
+    assert video_format_from_name(video_format_name(.YUY2)) == .YUY2
+    assert video_format_from_name("nope") == .None
+}
+
+test "colors pack and unpack" {
+    let c = rgba_to_abgr(0x11, 0x22, 0x33, 0x44)
+    assert c == 0x44332211
+    let (r, g, b, a) = abgr_to_rgba(c)
+    assert r == 0x11 && g == 0x22 && b == 0x33 && a == 0x44
+    let (r2, g2, b2, a2) = hex_to_rgba(0x11223344)
+    assert r2 == 0x11 && g2 == 0x22 && b2 == 0x33 && a2 == 0x44
+}
+
+test "defaults mirror OBS Studio" {
+    let v = default_video_info()
+    assert v.base_width == 1920 && v.base_height == 1080
+    assert v.fps_num == 60 && v.fps_den == 1
+    assert v.output_format == .NV12
+    assert v.colorspace == .Cs709 && v.range == .Partial
+    let a = default_audio_info()
+    assert a.samples_per_sec == 48000 && a.speakers == .Stereo
+}

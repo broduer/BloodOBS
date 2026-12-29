@@ -1,0 +1,246 @@
+/// Streaming services (plugins/rtmp-services): service definitions, servers,
+/// stream key settings and RTMP URL parsing.
+namespace obs
+
+pub struct ServiceServer {
+    pub name: str = ""
+    pub url: str = ""
+}
+
+/// A streaming service entry (services.json in rtmp-services).
+pub struct ServiceInfo {
+    pub id: str = ""
+    pub name: str = ""
+    pub servers: Vec<ServiceServer> = Vec.new()
+    pub stream_key_url: str = ""
+}
+
+/// Parsed rtmp:// URL: host, port, application and stream key.
+pub struct RtmpUrl {
+    pub host: str = ""
+    pub port: u16 = 1935
+    pub app: str = ""
+    pub stream_key: str = ""
+    pub secure: bool = false
+}
+
+/// Built-in service list (subset of OBS rtmp-services services.json).
+pub fn service_infos() -> Vec<ServiceInfo> {
+    let out = Vec.new()
+    let custom = ServiceInfo { id: "rtmp_custom", name: "Custom...", stream_key_url: "" }
+    custom.servers.push(ServiceServer { name: "Custom Server", url: "rtmp://" })
+    out.push(custom)
+
+    let twitch = ServiceInfo { id: "twitch", name: "Twitch", stream_key_url: "https://dashboard.twitch.tv/settings/stream" }
+    twitch.servers.push(ServiceServer { name: "Auto (Recommended)", url: "rtmp://live.twitch.tv/app" })
+    twitch.servers.push(ServiceServer { name: "US West: California", url: "rtmp://live-sjc01.twitch.tv/app" })
+    twitch.servers.push(ServiceServer { name: "EU: Frankfurt", url: "rtmp://live-fra02.twitch.tv/app" })
+    twitch.servers.push(ServiceServer { name: "Asia: Tokyo", url: "rtmp://live-tok01.twitch.tv/app" })
+    out.push(twitch)
+
+    let youtube = ServiceInfo { id: "youtube", name: "YouTube - RTMPS", stream_key_url: "https://www.youtube.com/live_dashboard" }
+    youtube.servers.push(ServiceServer { name: "Primary YouTube ingest server", url: "rtmps://a.rtmps.youtube.com:443/live2" })
+    youtube.servers.push(ServiceServer { name: "Backup YouTube ingest server", url: "rtmps://b.rtmps.youtube.com:443/live2" })
+    out.push(youtube)
+
+    let facebook = ServiceInfo { id: "facebook", name: "Facebook Live", stream_key_url: "https://www.facebook.com/live/producer" }
+    facebook.servers.push(ServiceServer { name: "Default", url: "rtmps://live-api-s.facebook.com:443/rtmp" })
+    out.push(facebook)
+
+    out
+}
+
+pub fn service_by_id(service_id: str) -> Option<ServiceInfo> {
+    for s in service_infos() {
+        if s.id == service_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn service_display_name(service_id: str) -> str {
+    match service_by_id(service_id) {
+        .Some(s) => s.name.clone(),
+        .None => "Custom...",
+    }
+}
+
+/// Default settings for a streaming service (rtmp_custom / rtmp_common).
+pub fn service_defaults(service_id: str) -> Data {
+    let d = Data.new()
+    match service_id {
+        "rtmp_custom" => {
+            d.set_string("server", "")
+            d.set_string("key", "")
+            d.set_bool("use_auth", false)
+            d.set_string("username", "")
+            d.set_string("password", "")
+        },
+        _ => {
+            d.set_string("server", "auto")
+            d.set_string("key", "")
+            d.set_bool("use_auth", false)
+            d.set_string("username", "")
+            d.set_string("password", "")
+            d.set_bool("bwtest", false)
+        },
+    }
+    d
+}
+
+pub fn service_properties(service_id: str) -> Properties {
+    let p = Properties.new()
+    let info = service_by_id(service_id)
+    match info {
+        .Some(svc) => {
+            if svc.servers.len() > 0 {
+                p.add_list("server", "Server", .Dropdown, svc.servers[0].url.clone())
+                for srv in svc.servers {
+                    p.add_item("server", srv.url, srv.name)
+                }
+                p.add_item("server", "auto", "Auto (Recommended)")
+            } else {
+                p.add_text("server", "Server", "rtmp://", false)
+            }
+        },
+        .None => {
+            p.add_text("server", "Server", "rtmp://", false)
+        },
+    }
+    p.add_text("key", "Stream Key", "", false)
+    p.add_bool("use_auth", "Use Authentication", false)
+    p.add_text("username", "Username", "", false)
+    p.add_text("password", "Password", "", false)
+    p
+}
+
+/// Resolve the ingest URL for a service from its settings ("auto" picks the default server).
+pub fn service_resolve_server(service_id: str, settings: Data) -> str {
+    let chosen = settings.get_string("server")
+    if chosen.len() > 0 && chosen != "auto" { return chosen }
+    match service_by_id(service_id) {
+        .Some(svc) => {
+            if svc.servers.len() > 0 { svc.servers[0].url.clone() } else { "" }
+        },
+        .None => "",
+    }
+}
+
+/// Join an ingest server URL and stream key into the publish URL.
+pub fn service_stream_url(server: str, key: str) -> str {
+    let s = server.trim()
+    let k = key.trim()
+    if k.len() == 0 { return s.clone() }
+    if s.ends_with("/") {
+        return "${s}${k}"
+    }
+    "${s}/${k}"
+}
+
+/// Parse an rtmp:// or rtmps:// URL into host, port, app and stream key.
+pub fn parse_rtmp_url(url: str) -> Option<RtmpUrl> {
+    let t = url.trim()
+    let lower = t.lower()
+    let secure = false
+    let rest = ""
+    if lower.starts_with("rtmps://") {
+        secure = true
+        rest = t[8..t.len()]
+    } else if lower.starts_with("rtmp://") {
+        rest = t[7..t.len()]
+    } else {
+        return .None
+    }
+    let slash = find_byte_in(rest, '/')
+    let authority = if slash >= 0 { rest[0..slash.to_u64()] } else { rest }
+    let path = if slash >= 0 { rest[(slash.to_u64() + 1)..rest.len()] } else { "" }
+    if authority.len() == 0 { return .None }
+    let host = authority
+    let port: u16 = if secure { 443 } else { 1935 }
+    let colon = find_byte_in(authority, ':')
+    if colon >= 0 {
+        host = authority[0..colon.to_u64()]
+        let ps = authority[(colon.to_u64() + 1)..authority.len()]
+        let p = std.num.parse_u16(ps) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if p > 0 { port = p }
+    }
+    let app = path
+    let key = ""
+    let ps = find_byte_in(path, '/')
+    if ps >= 0 {
+        app = path[0..ps.to_u64()]
+        key = path[(ps.to_u64() + 1)..path.len()]
+    }
+    .Some(RtmpUrl { host: host.clone(), port, app: app.clone(), stream_key: key.clone(), secure })
+}
+
+priv fn find_byte_in(s: str, ch: u8) -> i32 {
+    for i in 0..s.len() {
+        if s.byte(i) == ch { return i.to_i32() }
+    }
+    -1
+}
+
+/// Build the URL for the RTMP "connect" and "publish" commands from a parsed URL.
+pub fn RtmpUrl.publish_name(u: RtmpUrl) -> str {
+    if u.stream_key.len() > 0 { u.stream_key.clone() } else { "stream" }
+}
+
+/// Streaming service state for an output (rtmp_output / rtmp_common).
+pub struct StreamTarget {
+    pub service_id: str = "rtmp_custom"
+    pub url: str = ""
+    pub key: str = ""
+    pub connected: bool = false
+    pub bytes_sent: u64 = 0
+    pub frames_sent: u64 = 0
+}
+
+pub fn StreamTarget.new(service_id: str, settings: Data) -> StreamTarget {
+    let server = service_resolve_server(service_id, settings)
+    let key = settings.get_string("key")
+    StreamTarget {
+        service_id: service_id.clone(),
+        url: service_stream_url(server, key),
+        key: key.clone(),
+        connected: false,
+        bytes_sent: 0,
+        frames_sent: 0,
+    }
+}
+
+pub fn StreamTarget.parsed(t: StreamTarget) -> Option<RtmpUrl> {
+    parse_rtmp_url(t.url)
+}
+
+test "services, servers and properties" {
+    let infos = service_infos()
+    assert infos.len() == 4
+    let twitch = service_by_id("twitch") ?? ServiceInfo { id: "", name: "" }
+    assert twitch.name == "Twitch" && twitch.servers.len() == 4
+    assert service_resolve_server("twitch", Data.new()) == "rtmp://live.twitch.tv/app"
+    let d = Data.new()
+    d.set_string("server", "rtmp://live-fra02.twitch.tv/app")
+    d.set_string("key", "live_123_abc")
+    assert service_resolve_server("twitch", d) == "rtmp://live-fra02.twitch.tv/app"
+    assert service_stream_url("rtmp://live.twitch.tv/app", "live_123") == "rtmp://live.twitch.tv/app/live_123"
+    assert service_stream_url("rtmp://live.twitch.tv/app/", "live_123") == "rtmp://live.twitch.tv/app/live_123"
+    let p = service_properties("twitch")
+    assert p.has("server") && p.has("key")
+    assert service_defaults("rtmp_custom").get_string("server") == ""
+}
+
+test "rtmp url parsing and stream targets" {
+    let u = parse_rtmp_url("rtmp://live.twitch.tv/app/live_123_abc") ?? RtmpUrl {}
+    assert u.host == "live.twitch.tv" && u.port == 1935 && u.app == "app" && u.stream_key == "live_123_abc" && !u.secure
+    let s = parse_rtmp_url("rtmps://a.rtmps.youtube.com:443/live2/key123") ?? RtmpUrl {}
+    assert s.host == "a.rtmps.youtube.com" && s.port == 443 && s.app == "live2" && s.stream_key == "key123" && s.secure
+    assert parse_rtmp_url("http://example.com") is .None
+    assert parse_rtmp_url("rtmp://") is .None
+    let d = service_defaults("rtmp_custom")
+    d.set_string("server", "rtmp://localhost:1935/live")
+    d.set_string("key", "test")
+    let t = StreamTarget.new("rtmp_custom", d)
+    assert t.url == "rtmp://localhost:1935/live/test"
+    let parsed = t.parsed() ?? RtmpUrl {}
+    assert parsed.host == "localhost" && parsed.port == 1935 && parsed.app == "live" && parsed.publish_name() == "test"
+}

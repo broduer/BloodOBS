@@ -1,0 +1,219 @@
+/// Hotkey bindings (libobs/obs-hotkey.c + frontend hotkey names):
+/// registration of named actions with default key chords, rebinding and
+/// dispatch by key chord.
+namespace obs
+
+/// Modifier flags (obs_key_modifiers style: ctrl/alt/shift/command).
+pub const MOD_CTRL: u32 = 1 << 0
+pub const MOD_ALT: u32 = 1 << 1
+pub const MOD_SHIFT: u32 = 1 << 2
+pub const MOD_CMD: u32 = 1 << 3
+
+/// Frontend hotkey action ids (OBSBasic / libobs names).
+pub const HK_START_STREAMING: str = "OBSBasic.StartStreaming"
+pub const HK_STOP_STREAMING: str = "OBSBasic.StopStreaming"
+pub const HK_START_RECORDING: str = "OBSBasic.StartRecording"
+pub const HK_STOP_RECORDING: str = "OBSBasic.StopRecording"
+pub const HK_START_REPLAY: str = "OBSBasic.StartReplayBuffer"
+pub const HK_STOP_REPLAY: str = "OBSBasic.StopReplayBuffer"
+pub const HK_SCREENSHOT: str = "OBSBasic.Screenshot"
+pub const HK_TOGGLE_STUDIO_MODE: str = "OBSBasic.ToggleStudioMode"
+pub const HK_STUDIO_TRANSITION: str = "OBSBasic.TriggerStudioModeTransition"
+pub const HK_MUTE: str = "libobs.mute"
+pub const HK_UNMUTE: str = "libobs.unmute"
+pub const HK_PUSH_TO_MUTE: str = "libobs.push-to-mute"
+pub const HK_PUSH_TO_TALK: str = "libobs.push-to-talk"
+pub const HK_SHOW_SCENE_ITEM: str = "libobs.show_scene_item"
+pub const HK_HIDE_SCENE_ITEM: str = "libobs.hide_scene_item"
+pub const HK_ENABLE_FILTER: str = "libobs.enable_filter"
+pub const HK_DISABLE_FILTER: str = "libobs.disable_filter"
+
+/// One hotkey action and its key binding.
+pub struct HotkeyBinding {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub description: str = ""
+    pub key: str = ""
+    pub modifiers: u32 = 0
+    pub target_id: u64 = 0
+    pub pressed: bool = false
+    pub enabled: bool = true
+}
+
+/// Hotkey registry with dispatch log.
+pub struct HotkeyRegistry {
+    pub bindings: Vec<HotkeyBinding> = Vec.new()
+    pub next_id: u64 = 1
+    pub triggered: Vec<u64> = Vec.new()
+}
+
+pub fn HotkeyRegistry.new() -> HotkeyRegistry { HotkeyRegistry {} }
+
+pub fn HotkeyRegistry.register(mut r: HotkeyRegistry, name: str, description: str, key: str, modifiers: u32, target_id: u64) -> u64 {
+    let id = r.next_id
+    r.next_id += 1
+    r.bindings.push(HotkeyBinding {
+        id,
+        name: name.clone(),
+        description: description.clone(),
+        key: key.clone(),
+        modifiers,
+        target_id,
+    })
+    id
+}
+
+pub fn HotkeyRegistry.find_index(r: HotkeyRegistry, id: u64) -> Option<u64> {
+    for i in 0..r.bindings.len() {
+        if r.bindings[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn HotkeyRegistry.find_by_name(r: HotkeyRegistry, name: str, target_id: u64) -> Option<u64> {
+    for i in 0..r.bindings.len() {
+        if r.bindings[i].name == name && (target_id == 0 || r.bindings[i].target_id == target_id) {
+            return .Some(r.bindings[i].id)
+        }
+    }
+    .None
+}
+
+pub fn HotkeyRegistry.bind(mut r: HotkeyRegistry, id: u64, key: str, modifiers: u32) -> bool {
+    match r.find_index(id) {
+        .Some(i) => {
+            r.bindings[i].key = key.clone()
+            r.bindings[i].modifiers = modifiers
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn HotkeyRegistry.unbind(mut r: HotkeyRegistry, id: u64) -> bool {
+    match r.find_index(id) {
+        .Some(i) => {
+            r.bindings[i].key = ""
+            r.bindings[i].modifiers = 0
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn HotkeyRegistry.set_enabled(mut r: HotkeyRegistry, id: u64, enabled: bool) -> bool {
+    match r.find_index(id) {
+        .Some(i) => {
+            r.bindings[i].enabled = enabled
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn HotkeyRegistry.remove(mut r: HotkeyRegistry, id: u64) -> bool {
+    match r.find_index(id) {
+        .Some(i) => {
+            let _ = r.bindings.remove(i) ?? HotkeyBinding {}
+            true
+        },
+        .None => false,
+    }
+}
+
+/// All hotkey ids bound to a key chord (enabled only).
+pub fn HotkeyRegistry.match(r: HotkeyRegistry, key: str, modifiers: u32) -> Vec<u64> {
+    let out = Vec.new()
+    if key.len() == 0 { return out }
+    for b in r.bindings {
+        if b.enabled && b.key == key && b.modifiers == modifiers { out.push(b.id) }
+    }
+    out
+}
+
+/// Press a key chord: triggers matching bindings and records them.
+pub fn HotkeyRegistry.press(mut r: HotkeyRegistry, key: str, modifiers: u32) -> Vec<u64> {
+    let ids = r.match(key, modifiers)
+    for id in ids {
+        match r.find_index(id) {
+            .Some(i) => { r.bindings[i].pressed = true },
+            .None => {},
+        }
+        r.triggered.push(id)
+    }
+    ids
+}
+
+/// Release a key chord (clears pressed state).
+pub fn HotkeyRegistry.release(mut r: HotkeyRegistry, key: str, modifiers: u32) {
+    for i in 0..r.bindings.len() {
+        if r.bindings[i].key == key && r.bindings[i].modifiers == modifiers {
+            r.bindings[i].pressed = false
+        }
+    }
+}
+
+/// Trigger a hotkey by id directly.
+pub fn HotkeyRegistry.trigger(mut r: HotkeyRegistry, id: u64) -> bool {
+    match r.find_index(id) {
+        .Some(_) => {
+            r.triggered.push(id)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn HotkeyRegistry.count(r: HotkeyRegistry) -> u64 { r.bindings.len() }
+
+/// Register the standard OBS frontend hotkeys.
+pub fn HotkeyRegistry.register_defaults(mut r: HotkeyRegistry) {
+    let _ = r.register(HK_START_STREAMING, "Start Streaming", "", 0, 0)
+    let _ = r.register(HK_STOP_STREAMING, "Stop Streaming", "", 0, 0)
+    let _ = r.register(HK_START_RECORDING, "Start Recording", "", 0, 0)
+    let _ = r.register(HK_STOP_RECORDING, "Stop Recording", "", 0, 0)
+    let _ = r.register(HK_START_REPLAY, "Start Replay Buffer", "", 0, 0)
+    let _ = r.register(HK_STOP_REPLAY, "Stop Replay Buffer", "", 0, 0)
+    let _ = r.register(HK_SCREENSHOT, "Screenshot", "", 0, 0)
+    let _ = r.register(HK_TOGGLE_STUDIO_MODE, "Toggle Studio Mode", "", 0, 0)
+    let _ = r.register(HK_STUDIO_TRANSITION, "Transition", "", 0, 0)
+}
+
+/// Register the per-source OBS hotkeys (mute, push-to-talk, show/hide item).
+pub fn HotkeyRegistry.register_source_hotkeys(mut r: HotkeyRegistry, source_id: u64, has_audio: bool, has_video: bool) {
+    if has_audio {
+        let _ = r.register(HK_MUTE, "Unmute", "", 0, source_id)
+        let _ = r.register(HK_UNMUTE, "Mute", "", 0, source_id)
+        let _ = r.register(HK_PUSH_TO_MUTE, "Push to mute", "", 0, source_id)
+        let _ = r.register(HK_PUSH_TO_TALK, "Push to talk", "", 0, source_id)
+    }
+    if has_video {
+        let _ = r.register(HK_SHOW_SCENE_ITEM, "Show", "", 0, source_id)
+        let _ = r.register(HK_HIDE_SCENE_ITEM, "Hide", "", 0, source_id)
+    }
+}
+
+test "hotkey registration, binding and dispatch" {
+    let r = HotkeyRegistry.new()
+    r.register_defaults()
+    assert r.count() == 9
+    let start = r.find_by_name(HK_START_RECORDING, 0) ?? 0
+    assert start != 0
+    assert r.bind(start, "F9", MOD_CTRL)
+    assert r.match("F9", MOD_CTRL).len() == 1
+    assert r.match("F9", 0).len() == 0
+    let hit = r.press("F9", MOD_CTRL)
+    assert hit.len() == 1 && hit[0] == start
+    assert r.triggered.len() == 1
+    assert r.bindings[r.find_index(start) ?? 0].pressed
+    r.release("F9", MOD_CTRL)
+    assert !r.bindings[r.find_index(start) ?? 0].pressed
+    assert r.unbind(start)
+    assert r.match("F9", MOD_CTRL).len() == 0
+    r.register_source_hotkeys(7, true, true)
+    assert r.find_by_name(HK_MUTE, 7) is .Some(_)
+    assert r.find_by_name(HK_HIDE_SCENE_ITEM, 7) is .Some(_)
+    assert r.remove(start)
+    assert r.count() == 14
+    assert r.trigger(999) == false
+}

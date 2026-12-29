@@ -1,0 +1,817 @@
+/// Video pipeline: canonical RGBA frames, OBS pixel-format conversion with
+/// BT.601/709/2020 matrices and full/partial range, scalers and frame timing.
+namespace obs
+
+/// Canonical RGBA8 video frame (straight alpha, row-major, 4 bytes per pixel).
+pub struct Frame {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub timestamp: u64 = 0
+    pub data: Vec<u8> = Vec.new()
+}
+
+/// A converted frame in an OBS pixel format (planar or packed, 8-bit).
+pub struct RawFrame {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub format: VideoFormat = .RGBA
+    pub timestamp: u64 = 0
+    pub planes: Vec<Vec<u8>> = Vec.new()
+    pub linesize: Vec<u32> = Vec.new()
+}
+
+pub fn Frame.new(width: u32, height: u32) -> Frame {
+    Frame { width, height, timestamp: 0, data: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 0) }
+}
+
+pub fn Frame.filled(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> Frame {
+    let f = Frame.new(width, height)
+    f.fill(r, g, b, a)
+    f
+}
+
+pub fn Frame.is_empty(f: Frame) -> bool { f.width == 0 || f.height == 0 || f.data.len() == 0 }
+
+pub fn Frame.byte_len(f: Frame) -> u64 { f.data.len() }
+
+pub fn Frame.fill(mut f: Frame, r: u8, g: u8, b: u8, a: u8) {
+    for i in 0..(f.width.to_u64() * f.height.to_u64()) {
+        let idx = i * 4
+        f.data[idx] = r
+        f.data[idx + 1] = g
+        f.data[idx + 2] = b
+        f.data[idx + 3] = a
+    }
+}
+
+pub fn Frame.get_pixel(f: Frame, x: i32, y: i32) -> (u8, u8, u8, u8) {
+    if x < 0 || y < 0 || x >= f.width.to_i32() || y >= f.height.to_i32() { return (0, 0, 0, 0) }
+    let idx = (y.to_u64() * f.width.to_u64() + x.to_u64()) * 4
+    (f.data[idx], f.data[idx + 1], f.data[idx + 2], f.data[idx + 3])
+}
+
+pub fn Frame.set_pixel(mut f: Frame, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if x < 0 || y < 0 || x >= f.width.to_i32() || y >= f.height.to_i32() { return }
+    let idx = (y.to_u64() * f.width.to_u64() + x.to_u64()) * 4
+    f.data[idx] = r
+    f.data[idx + 1] = g
+    f.data[idx + 2] = b
+    f.data[idx + 3] = a
+}
+
+/// Write an opaque rectangle, clipped to the frame.
+pub fn Frame.fill_rect(mut f: Frame, x: i32, y: i32, w: i32, h: i32, r: u8, g: u8, b: u8, a: u8) {
+    let x0 = if x < 0 { 0 } else { x }
+    let y0 = if y < 0 { 0 } else { y }
+    let x1 = if x + w > f.width.to_i32() { f.width.to_i32() } else { x + w }
+    let y1 = if y + h > f.height.to_i32() { f.height.to_i32() } else { y + h }
+    if x1 <= x0 || y1 <= y0 { return }
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            f.set_pixel(xx, yy, r, g, b, a)
+        }
+    }
+}
+
+/// Copy a frame (used by filters and views).
+pub fn Frame.duplicate(f: Frame) -> Frame {
+    Frame { width: f.width, height: f.height, timestamp: f.timestamp, data: f.data.clone() }
+}
+
+/// Color matrix coefficients (Kb, Kr) for a colorspace.
+@derive(Copy, Show)
+pub struct ColorMatrix {
+    pub kr: f32 = 0.2126
+    pub kb: f32 = 0.0722
+    pub kg: f32 = 0.7152
+    pub full_range: bool = false
+}
+
+pub fn resolve_colorspace(cs: VideoColorspace) -> VideoColorspace {
+    match cs {
+        .Default => .Cs709,
+        .Srgb => .Cs709,
+        other => other,
+    }
+}
+
+pub fn resolve_range(range: VideoRange, cs: VideoColorspace) -> VideoRange {
+    match range {
+        .Default => match cs {
+            .Srgb => .Full,
+            _ => .Partial,
+        },
+        other => other,
+    }
+}
+
+pub fn color_matrix_for(cs: VideoColorspace, range: VideoRange) -> ColorMatrix {
+    let resolved = resolve_colorspace(cs)
+    let kr: f32 = match resolved {
+        .Cs601 => 0.299,
+        .Cs709 => 0.2126,
+        .Cs2100Pq | .Cs2100Hlg => 0.2627,
+        _ => 0.2126,
+    }
+    let kb: f32 = match resolved {
+        .Cs601 => 0.114,
+        .Cs709 => 0.0722,
+        .Cs2100Pq | .Cs2100Hlg => 0.0593,
+        _ => 0.0722,
+    }
+    let full = resolve_range(range, cs) == .Full
+    ColorMatrix { kr, kb, kg: 1.0 - kr - kb, full_range: full }
+}
+
+priv fn clamp_u8(x: f32) -> u8 {
+    x.clamp(0.0, 255.0).round().to_u8()
+}
+
+/// RGB (0..255) to YCbCr (0..255) with the matrix's range.
+pub fn rgb_to_yuv(r: u8, g: u8, b: u8, m: ColorMatrix) -> (u8, u8, u8) {
+    let rf = r.to_f32() / 255.0
+    let gf = g.to_f32() / 255.0
+    let bf = b.to_f32() / 255.0
+    let y = m.kr * rf + m.kg * gf + m.kb * bf
+    let cb = (bf - y) / (2.0 * (1.0 - m.kb))
+    let cr = (rf - y) / (2.0 * (1.0 - m.kr))
+    if m.full_range {
+        (clamp_u8(y * 255.0), clamp_u8(128.0 + cb * 255.0), clamp_u8(128.0 + cr * 255.0))
+    } else {
+        (clamp_u8(16.0 + y * 219.0), clamp_u8(128.0 + cb * 224.0), clamp_u8(128.0 + cr * 224.0))
+    }
+}
+
+/// YCbCr (0..255) to RGB (0..255) with the matrix's range.
+pub fn yuv_to_rgb(y: u8, cb: u8, cr: u8, m: ColorMatrix) -> (u8, u8, u8) {
+    let yf = y.to_f32()
+    let cbf = cb.to_f32() - 128.0
+    let crf = cr.to_f32() - 128.0
+    let yn: f32 = if m.full_range { yf / 255.0 } else { (yf - 16.0) / 219.0 }
+    let cbn: f32 = if m.full_range { cbf / 255.0 } else { cbf / 224.0 }
+    let crn: f32 = if m.full_range { crf / 255.0 } else { crf / 224.0 }
+    let rf = yn + 2.0 * (1.0 - m.kr) * crn
+    let bf = yn + 2.0 * (1.0 - m.kb) * cbn
+    let gf = (yn - m.kr * rf - m.kb * bf) / m.kg
+    (clamp_u8(rf * 255.0), clamp_u8(gf * 255.0), clamp_u8(bf * 255.0))
+}
+
+/// Convert a canonical RGBA frame to an OBS pixel format.
+pub fn Frame.to_raw(f: Frame, format: VideoFormat, cs: VideoColorspace, range: VideoRange) -> RawFrame {
+    let m = color_matrix_for(cs, range)
+    let w = f.width
+    let h = f.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let raw = RawFrame { width: w, height: h, format, timestamp: f.timestamp, planes: Vec.new(), linesize: Vec.new() }
+    match format {
+        .RGBA => {
+            raw.planes.push(f.data.clone())
+            raw.linesize.push(w * 4)
+        },
+        .BGRA => {
+            let p = Vec.filled<u8>(wu * hu * 4, 0)
+            for i in 0..(wu * hu) {
+                let s = i * 4
+                p[s] = f.data[s + 2]
+                p[s + 1] = f.data[s + 1]
+                p[s + 2] = f.data[s]
+                p[s + 3] = f.data[s + 3]
+            }
+            raw.planes.push(p)
+            raw.linesize.push(w * 4)
+        },
+        .BGRX => {
+            let p = Vec.filled<u8>(wu * hu * 4, 255)
+            for i in 0..(wu * hu) {
+                let s = i * 4
+                p[s] = f.data[s + 2]
+                p[s + 1] = f.data[s + 1]
+                p[s + 2] = f.data[s]
+                p[s + 3] = 255
+            }
+            raw.planes.push(p)
+            raw.linesize.push(w * 4)
+        },
+        .BGR3 => {
+            let p = Vec.filled<u8>(wu * hu * 3, 0)
+            for i in 0..(wu * hu) {
+                let s = i * 4
+                let d = i * 3
+                p[d] = f.data[s + 2]
+                p[d + 1] = f.data[s + 1]
+                p[d + 2] = f.data[s]
+            }
+            raw.planes.push(p)
+            raw.linesize.push(w * 3)
+        },
+        .Y800 => {
+            let p = Vec.filled<u8>(wu * hu, 0)
+            for i in 0..(wu * hu) {
+                let s = i * 4
+                let (yy, _, _) = rgb_to_yuv(f.data[s], f.data[s + 1], f.data[s + 2], m)
+                p[i] = yy
+            }
+            raw.planes.push(p)
+            raw.linesize.push(w)
+        },
+        .AYUV => {
+            let p = Vec.filled<u8>(wu * hu * 4, 0)
+            for i in 0..(wu * hu) {
+                let s = i * 4
+                let d = i * 4
+                let (yy, u, v) = rgb_to_yuv(f.data[s], f.data[s + 1], f.data[s + 2], m)
+                p[d] = f.data[s + 3]
+                p[d + 1] = yy
+                p[d + 2] = u
+                p[d + 3] = v
+            }
+            raw.planes.push(p)
+            raw.linesize.push(w * 4)
+        },
+        .I420 | .I40A => {
+            let cw = (wu + 1) / 2
+            let chh = (hu + 1) / 2
+            let yp = Vec.filled<u8>(wu * hu, 0)
+            let up = Vec.filled<u8>(cw * chh, 0)
+            let vp = Vec.filled<u8>(cw * chh, 0)
+            for yy in 0..hu {
+                for xx in 0..wu {
+                    let s = (yy * wu + xx) * 4
+                    let (yv, _, _) = rgb_to_yuv(f.data[s], f.data[s + 1], f.data[s + 2], m)
+                    yp[yy * wu + xx] = yv
+                }
+            }
+            for cy in 0..chh {
+                for cx in 0..cw {
+                    let x0 = cx * 2
+                    let y0 = cy * 2
+                    let x1 = if x0 + 1 >= wu { wu - 1 } else { x0 + 1 }
+                    let y1 = if y0 + 1 >= hu { hu - 1 } else { y0 + 1 }
+                    let sr: u32 = 0
+                    let sg: u32 = 0
+                    let sb: u32 = 0
+                    let coords = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                    for c in coords {
+                        let s = (c.1 * wu + c.0) * 4
+                        sr += f.data[s].to_u32()
+                        sg += f.data[s + 1].to_u32()
+                        sb += f.data[s + 2].to_u32()
+                    }
+                    let (_, u, v) = rgb_to_yuv((sr / 4).to_u8(), (sg / 4).to_u8(), (sb / 4).to_u8(), m)
+                    up[cy * cw + cx] = u
+                    vp[cy * cw + cx] = v
+                }
+            }
+            raw.planes.push(yp)
+            raw.planes.push(up)
+            raw.planes.push(vp)
+            raw.linesize.push(w)
+            raw.linesize.push(cw.to_u32())
+            raw.linesize.push(cw.to_u32())
+            if format == .I40A {
+                let ap = Vec.filled<u8>(wu * hu, 255)
+                for i in 0..(wu * hu) { ap[i] = f.data[i * 4 + 3] }
+                raw.planes.push(ap)
+                raw.linesize.push(w)
+            }
+        },
+        .NV12 => {
+            let cw = (wu + 1) / 2
+            let chh = (hu + 1) / 2
+            let yp = Vec.filled<u8>(wu * hu, 0)
+            let uvp = Vec.filled<u8>(cw * chh * 2, 128)
+            for yy in 0..hu {
+                for xx in 0..wu {
+                    let s = (yy * wu + xx) * 4
+                    let (yv, _, _) = rgb_to_yuv(f.data[s], f.data[s + 1], f.data[s + 2], m)
+                    yp[yy * wu + xx] = yv
+                }
+            }
+            for cy in 0..chh {
+                for cx in 0..cw {
+                    let x0 = cx * 2
+                    let y0 = cy * 2
+                    let x1 = if x0 + 1 >= wu { wu - 1 } else { x0 + 1 }
+                    let y1 = if y0 + 1 >= hu { hu - 1 } else { y0 + 1 }
+                    let sr: u32 = 0
+                    let sg: u32 = 0
+                    let sb: u32 = 0
+                    let coords = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                    for c in coords {
+                        let s = (c.1 * wu + c.0) * 4
+                        sr += f.data[s].to_u32()
+                        sg += f.data[s + 1].to_u32()
+                        sb += f.data[s + 2].to_u32()
+                    }
+                    let (_, u, v) = rgb_to_yuv((sr / 4).to_u8(), (sg / 4).to_u8(), (sb / 4).to_u8(), m)
+                    let d = (cy * cw + cx) * 2
+                    uvp[d] = u
+                    uvp[d + 1] = v
+                }
+            }
+            raw.planes.push(yp)
+            raw.planes.push(uvp)
+            raw.linesize.push(w)
+            raw.linesize.push((cw * 2).to_u32())
+        },
+        .YUY2 | .UYVY | .YVYU => {
+            let p = Vec.filled<u8>(wu * hu * 2, 128)
+            for yy in 0..hu {
+                let xx: u64 = 0
+                while xx < wu {
+                    let x1 = if xx + 1 >= wu { wu - 1 } else { xx + 1 }
+                    let s0 = (yy * wu + xx) * 4
+                    let s1 = (yy * wu + x1) * 4
+                    let (y0, u0, v0) = rgb_to_yuv(f.data[s0], f.data[s0 + 1], f.data[s0 + 2], m)
+                    let (y1, u1, v1) = rgb_to_yuv(f.data[s1], f.data[s1 + 1], f.data[s1 + 2], m)
+                    let u = ((u0.to_u32() + u1.to_u32()) / 2).to_u8()
+                    let v = ((v0.to_u32() + v1.to_u32()) / 2).to_u8()
+                    let d = (yy * wu + xx) * 2
+                    if format == .YUY2 {
+                        p[d] = y0; p[d + 1] = u; p[d + 2] = y1; p[d + 3] = v
+                    } else if format == .UYVY {
+                        p[d] = u; p[d + 1] = y0; p[d + 2] = v; p[d + 3] = y1
+                    } else {
+                        p[d] = y0; p[d + 1] = v; p[d + 2] = y1; p[d + 3] = u
+                    }
+                    xx += 2
+                }
+            }
+            raw.planes.push(p)
+            raw.linesize.push(w * 2)
+        },
+        .I444 | .I422 | .I42A | .YUVA => {
+            let subsample_v = format == .I422 || format == .I42A
+            let cw = wu
+            let chh = if subsample_v { (hu + 1) / 2 } else { hu }
+            let yp = Vec.filled<u8>(wu * hu, 0)
+            let up = Vec.filled<u8>(cw * chh, 0)
+            let vp = Vec.filled<u8>(cw * chh, 0)
+            for yy in 0..hu {
+                for xx in 0..wu {
+                    let s = (yy * wu + xx) * 4
+                    let (yv, u, v) = rgb_to_yuv(f.data[s], f.data[s + 1], f.data[s + 2], m)
+                    yp[yy * wu + xx] = yv
+                    if subsample_v {
+                        let cy = yy / 2
+                        if yy % 2 == 0 || yy + 1 >= hu {
+                            up[cy * cw + xx] = u
+                            vp[cy * cw + xx] = v
+                        }
+                    } else {
+                        up[yy * cw + xx] = u
+                        vp[yy * cw + xx] = v
+                    }
+                }
+            }
+            raw.planes.push(yp)
+            raw.planes.push(up)
+            raw.planes.push(vp)
+            raw.linesize.push(w)
+            raw.linesize.push(w)
+            raw.linesize.push(w)
+            if format == .I42A || format == .YUVA {
+                let ap = Vec.filled<u8>(wu * hu, 255)
+                for i in 0..(wu * hu) { ap[i] = f.data[i * 4 + 3] }
+                raw.planes.push(ap)
+                raw.linesize.push(w)
+            }
+        },
+        _ => {
+            raw.planes.push(f.data.clone())
+            raw.linesize.push(w * 4)
+        },
+    }
+    raw
+}
+
+/// Convert an OBS-format raw frame back to the canonical RGBA frame.
+pub fn RawFrame.to_frame(raw: RawFrame, cs: VideoColorspace, range: VideoRange) -> Frame {
+    let m = color_matrix_for(cs, range)
+    let w = raw.width
+    let h = raw.height
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let out = Frame { width: w, height: h, timestamp: raw.timestamp, data: Vec.filled<u8>(wu * hu * 4, 0) }
+    if raw.planes.len() == 0 { return out }
+    match raw.format {
+        .RGBA => {
+            if raw.planes[0].len() >= wu * hu * 4 { out.data = raw.planes[0].clone() }
+        },
+        .BGRA | .BGRX => {
+            let p = raw.planes[0]
+            for i in 0..(wu * hu) {
+                let s = i * 4
+                let d = i * 4
+                out.data[d] = p[s + 2]
+                out.data[d + 1] = p[s + 1]
+                out.data[d + 2] = p[s]
+                out.data[d + 3] = if raw.format == .BGRX { 255 } else { p[s + 3] }
+            }
+        },
+        .BGR3 => {
+            let p = raw.planes[0]
+            for i in 0..(wu * hu) {
+                let s = i * 3
+                let d = i * 4
+                out.data[d] = p[s + 2]
+                out.data[d + 1] = p[s + 1]
+                out.data[d + 2] = p[s]
+                out.data[d + 3] = 255
+            }
+        },
+        .Y800 => {
+            let p = raw.planes[0]
+            for i in 0..(wu * hu) {
+                let (r, g, b) = yuv_to_rgb(p[i], 128, 128, m)
+                let d = i * 4
+                out.data[d] = r; out.data[d + 1] = g; out.data[d + 2] = b; out.data[d + 3] = 255
+            }
+        },
+        .AYUV => {
+            let p = raw.planes[0]
+            for i in 0..(wu * hu) {
+                let s = i * 4
+                let (r, g, b) = yuv_to_rgb(p[s + 1], p[s + 2], p[s + 3], m)
+                let d = i * 4
+                out.data[d] = r; out.data[d + 1] = g; out.data[d + 2] = b; out.data[d + 3] = p[s]
+            }
+        },
+        .I420 | .I40A => {
+            if raw.planes.len() < 3 { return out }
+            let yp = raw.planes[0]
+            let up = raw.planes[1]
+            let vp = raw.planes[2]
+            let cw = (wu + 1) / 2
+            for yy in 0..hu {
+                for xx in 0..wu {
+                    let ci = (yy / 2) * cw + (xx / 2)
+                    let (r, g, b) = yuv_to_rgb(yp[yy * wu + xx], up[ci], vp[ci], m)
+                    let d = (yy * wu + xx) * 4
+                    out.data[d] = r; out.data[d + 1] = g; out.data[d + 2] = b
+                    out.data[d + 3] = if raw.format == .I40A && raw.planes.len() > 3 {
+                        raw.planes[3][yy * wu + xx]
+                    } else { 255 }
+                }
+            }
+        },
+        .NV12 => {
+            if raw.planes.len() < 2 { return out }
+            let yp = raw.planes[0]
+            let uvp = raw.planes[1]
+            let cw = (wu + 1) / 2
+            for yy in 0..hu {
+                for xx in 0..wu {
+                    let ci = ((yy / 2) * cw + (xx / 2)) * 2
+                    let (r, g, b) = yuv_to_rgb(yp[yy * wu + xx], uvp[ci], uvp[ci + 1], m)
+                    let d = (yy * wu + xx) * 4
+                    out.data[d] = r; out.data[d + 1] = g; out.data[d + 2] = b; out.data[d + 3] = 255
+                }
+            }
+        },
+        .YUY2 | .UYVY | .YVYU => {
+            let p = raw.planes[0]
+            for yy in 0..hu {
+                let xx: u64 = 0
+                while xx < wu {
+                    let d = (yy * wu + xx) * 2
+                    let (y0, y1, u, v) = if raw.format == .YUY2 {
+                        (p[d], p[d + 2], p[d + 1], p[d + 3])
+                    } else if raw.format == .UYVY {
+                        (p[d + 1], p[d + 3], p[d], p[d + 2])
+                    } else {
+                        (p[d], p[d + 2], p[d + 3], p[d + 1])
+                    }
+                    let (r0, g0, b0) = yuv_to_rgb(y0, u, v, m)
+                    let o0 = (yy * wu + xx) * 4
+                    out.data[o0] = r0; out.data[o0 + 1] = g0; out.data[o0 + 2] = b0; out.data[o0 + 3] = 255
+                    if xx + 1 < wu {
+                        let (r1, g1, b1) = yuv_to_rgb(y1, u, v, m)
+                        let o1 = o0 + 4
+                        out.data[o1] = r1; out.data[o1 + 1] = g1; out.data[o1 + 2] = b1; out.data[o1 + 3] = 255
+                    }
+                    xx += 2
+                }
+            }
+        },
+        .I444 | .I422 | .I42A | .YUVA => {
+            if raw.planes.len() < 3 { return out }
+            let yp = raw.planes[0]
+            let up = raw.planes[1]
+            let vp = raw.planes[2]
+            let subsample_v = raw.format == .I422 || raw.format == .I42A
+            for yy in 0..hu {
+                for xx in 0..wu {
+                    let ci = if subsample_v { (yy / 2) * wu + xx } else { yy * wu + xx }
+                    let (r, g, b) = yuv_to_rgb(yp[yy * wu + xx], up[ci], vp[ci], m)
+                    let d = (yy * wu + xx) * 4
+                    out.data[d] = r; out.data[d + 1] = g; out.data[d + 2] = b
+                    out.data[d + 3] = if (raw.format == .I42A || raw.format == .YUVA) && raw.planes.len() > 3 {
+                        raw.planes[3][yy * wu + xx]
+                    } else { 255 }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn sample_bilinear(f: Frame, x: f32, y: f32) -> (u8, u8, u8, u8) {
+    let w = f.width.to_i32()
+    let h = f.height.to_i32()
+    let x0 = x.floor().to_i32()
+    let y0 = y.floor().to_i32()
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let cx0 = std.num.clamp(x0, 0, w - 1)
+    let cy0 = std.num.clamp(y0, 0, h - 1)
+    let cx1 = std.num.clamp(x0 + 1, 0, w - 1)
+    let cy1 = std.num.clamp(y0 + 1, 0, h - 1)
+    let p00 = f.get_pixel(cx0, cy0)
+    let p10 = f.get_pixel(cx1, cy0)
+    let p01 = f.get_pixel(cx0, cy1)
+    let p11 = f.get_pixel(cx1, cy1)
+    let w00 = (1.0 - fx) * (1.0 - fy)
+    let w10 = fx * (1.0 - fy)
+    let w01 = (1.0 - fx) * fy
+    let w11 = fx * fy
+    (
+        clamp_u8(p00.0.to_f32() * w00 + p10.0.to_f32() * w10 + p01.0.to_f32() * w01 + p11.0.to_f32() * w11),
+        clamp_u8(p00.1.to_f32() * w00 + p10.1.to_f32() * w10 + p01.1.to_f32() * w01 + p11.1.to_f32() * w11),
+        clamp_u8(p00.2.to_f32() * w00 + p10.2.to_f32() * w10 + p01.2.to_f32() * w01 + p11.2.to_f32() * w11),
+        clamp_u8(p00.3.to_f32() * w00 + p10.3.to_f32() * w10 + p01.3.to_f32() * w01 + p11.3.to_f32() * w11),
+    )
+}
+
+priv fn cubic_weight(x: f32) -> f32 {
+    let a: f32 = -0.5
+    let ax = x.abs()
+    if ax <= 1.0 {
+        ((a + 2.0) * ax - (a + 3.0)) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((a * ax - 5.0 * a) * ax + 8.0 * a) * ax - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
+priv fn sample_bicubic(f: Frame, x: f32, y: f32) -> (u8, u8, u8, u8) {
+    let x0 = x.floor().to_i32()
+    let y0 = y.floor().to_i32()
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    let a: f32 = 0.0
+    for dyi in 0..4u64 {
+        let dy = dyi.to_i32() - 1
+        let wy = cubic_weight(fy - dy.to_f32())
+        for dxi in 0..4u64 {
+            let dx = dxi.to_i32() - 1
+            let wx = cubic_weight(fx - dx.to_f32())
+            let wgt = wx * wy
+            let p = f.get_pixel(x0 + dx, y0 + dy)
+            r += p.0.to_f32() * wgt
+            g += p.1.to_f32() * wgt
+            b += p.2.to_f32() * wgt
+            a += p.3.to_f32() * wgt
+        }
+    }
+    (clamp_u8(r), clamp_u8(g), clamp_u8(b), clamp_u8(a))
+}
+
+/// Scale a frame with the given OBS scale filter.
+pub fn Frame.scale(f: Frame, out_w: u32, out_h: u32, scale: ScaleType) -> Frame {
+    if f.width == out_w && f.height == out_h { return f.duplicate() }
+    if out_w == 0 || out_h == 0 || f.width == 0 || f.height == 0 { return Frame.new(out_w, out_h) }
+    let out = Frame.new(out_w, out_h)
+    let sw = f.width.to_f32()
+    let sh = f.height.to_f32()
+    let dw = out_w.to_f32()
+    let dh = out_h.to_f32()
+    match scale {
+        .Point | .Disable => {
+            for y in 0..out_h {
+                let sy = (((y.to_f32() + 0.5) * sh / dh).floor()).clamp(0.0, sh - 1.0).to_i32()
+                for x in 0..out_w {
+                    let sx = (((x.to_f32() + 0.5) * sw / dw).floor()).clamp(0.0, sw - 1.0).to_i32()
+                    let p = f.get_pixel(sx, sy)
+                    out.set_pixel(x.to_i32(), y.to_i32(), p.0, p.1, p.2, p.3)
+                }
+            }
+        },
+        .Area => {
+            // Box filter: average source pixels covered by each destination pixel.
+            let x_ratio = f.width.to_f32() / dw
+            let y_ratio = f.height.to_f32() / dh
+            for y in 0..out_h {
+                let sy0 = (y.to_f32() * y_ratio).floor().to_i32()
+                let sy1 = std.num.clamp(((y + 1).to_f32() * y_ratio).ceil().to_i32(), sy0 + 1, f.height.to_i32())
+                for x in 0..out_w {
+                    let sx0 = (x.to_f32() * x_ratio).floor().to_i32()
+                    let sx1 = std.num.clamp(((x + 1).to_f32() * x_ratio).ceil().to_i32(), sx0 + 1, f.width.to_i32())
+                    let sr: u64 = 0
+                    let sg: u64 = 0
+                    let sb: u64 = 0
+                    let sa: u64 = 0
+                    let n: u64 = 0
+                    for yy in sy0..sy1 {
+                        for xx in sx0..sx1 {
+                            let p = f.get_pixel(xx, yy)
+                            sr += p.0.to_u64(); sg += p.1.to_u64(); sb += p.2.to_u64(); sa += p.3.to_u64()
+                            n += 1
+                        }
+                    }
+                    if n == 0 { n = 1 }
+                    out.set_pixel(x.to_i32(), y.to_i32(), (sr / n).to_u8(), (sg / n).to_u8(), (sb / n).to_u8(), (sa / n).to_u8())
+                }
+            }
+        },
+        .Bicubic => {
+            for y in 0..out_h {
+                let sy = ((y.to_f32() + 0.5) * sh / dh) - 0.5
+                for x in 0..out_w {
+                    let sx = ((x.to_f32() + 0.5) * sw / dw) - 0.5
+                    let p = sample_bicubic(f, sx, sy)
+                    out.set_pixel(x.to_i32(), y.to_i32(), p.0, p.1, p.2, p.3)
+                }
+            }
+        },
+        .Lanczos => {
+            for y in 0..out_h {
+                let sy = ((y.to_f32() + 0.5) * sh / dh) - 0.5
+                for x in 0..out_w {
+                    let sx = ((x.to_f32() + 0.5) * sw / dw) - 0.5
+                    let x0 = sx.floor().to_i32()
+                    let y0 = sy.floor().to_i32()
+                    let fx = sx - x0.to_f32()
+                    let fy = sy - y0.to_f32()
+                    let r: f32 = 0.0
+                    let g: f32 = 0.0
+                    let b: f32 = 0.0
+                    let a: f32 = 0.0
+                    let wsum: f32 = 0.0
+                    for dyi in 0..6u64 {
+                        let dy = dyi.to_i32() - 2
+                        let wy = lanczos3(fy - dy.to_f32())
+                        for dxi in 0..6u64 {
+                            let dx = dxi.to_i32() - 2
+                            let wx = lanczos3(fx - dx.to_f32())
+                            let wgt = wx * wy
+                            let p = f.get_pixel(x0 + dx, y0 + dy)
+                            r += p.0.to_f32() * wgt
+                            g += p.1.to_f32() * wgt
+                            b += p.2.to_f32() * wgt
+                            a += p.3.to_f32() * wgt
+                            wsum += wgt
+                        }
+                    }
+                    if wsum == 0.0 { wsum = 1.0 }
+                    out.set_pixel(x.to_i32(), y.to_i32(), clamp_u8(r / wsum), clamp_u8(g / wsum), clamp_u8(b / wsum), clamp_u8(a / wsum))
+                }
+            }
+        },
+        .Bilinear => {
+            for y in 0..out_h {
+                let sy = ((y.to_f32() + 0.5) * sh / dh) - 0.5
+                for x in 0..out_w {
+                    let sx = ((x.to_f32() + 0.5) * sw / dw) - 0.5
+                    let p = sample_bilinear(f, sx, sy)
+                    out.set_pixel(x.to_i32(), y.to_i32(), p.0, p.1, p.2, p.3)
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs()
+    if ax < 0.0001 { return 1.0 }
+    if ax >= 3.0 { return 0.0 }
+    let px = 3.14159265 * ax
+    (px.sin() / px) * ((px / 3.0).sin() / (px / 3.0))
+}
+
+/// Scale the frame to a target size using OBS's default bicubic filter.
+pub fn Frame.resize(f: Frame, out_w: u32, out_h: u32) -> Frame {
+    f.scale(out_w, out_h, .Bicubic)
+}
+
+/// Duration of one video frame in nanoseconds.
+pub fn frame_duration_ns(fps_num: u32, fps_den: u32) -> u64 {
+    if fps_num == 0 { return 0 }
+    (1_000_000_000u64 * fps_den.to_u64()) / fps_num.to_u64()
+}
+
+/// Nanoseconds to video frame index.
+pub fn ns_to_frame(ns: u64, fps_num: u32, fps_den: u32) -> u64 {
+    if fps_den == 0 { return 0 }
+    (ns * fps_num.to_u64()) / (1_000_000_000u64 * fps_den.to_u64())
+}
+
+/// Video frame index to nanoseconds (pts).
+pub fn frame_to_ns(frame: u64, fps_num: u32, fps_den: u32) -> u64 {
+    if fps_num == 0 { return 0 }
+    (frame * 1_000_000_000u64 * fps_den.to_u64()) / fps_num.to_u64()
+}
+
+pub fn fps_value(fps_num: u32, fps_den: u32) -> f32 {
+    if fps_den == 0 { return 0.0 }
+    fps_num.to_f32() / fps_den.to_f32()
+}
+
+test "rgba to yuv and back stays close" {
+    let colors: [(u8, u8, u8); 5] = [(255, 255, 255), (0, 0, 0), (255, 0, 0), (0, 255, 0), (30, 120, 200)]
+    for cs in [VideoColorspace.Cs601, VideoColorspace.Cs709, VideoColorspace.Srgb] {
+        for range in [VideoRange.Partial, VideoRange.Full] {
+            let m = color_matrix_for(cs, range)
+            for c in colors {
+                let (y, u, v) = rgb_to_yuv(c.0, c.1, c.2, m)
+                let (r, g, b) = yuv_to_rgb(y, u, v, m)
+                assert (r.to_i32() - c.0.to_i32()).abs() <= 3
+                assert (g.to_i32() - c.1.to_i32()).abs() <= 3
+                assert (b.to_i32() - c.2.to_i32()).abs() <= 3
+            }
+        }
+    }
+}
+
+test "frame to raw formats and back" {
+    let f = Frame.filled(4, 4, 200, 100, 50, 255)
+    for fmt in [VideoFormat.RGBA, VideoFormat.BGRA, VideoFormat.BGRX, VideoFormat.BGR3, VideoFormat.Y800, VideoFormat.AYUV, VideoFormat.I420, VideoFormat.NV12, VideoFormat.YUY2, VideoFormat.UYVY, VideoFormat.YVYU, VideoFormat.I444, VideoFormat.I422] {
+        let raw = f.to_raw(fmt, .Cs709, .Partial)
+        assert raw.format == fmt
+        assert raw.planes.len() == video_format_planes(fmt).to_u64()
+        let back = raw.to_frame(.Cs709, .Partial)
+        assert back.width == 4 && back.height == 4
+        let p = back.get_pixel(1, 1)
+        let tol: i32 = if video_format_is_yuv(fmt) && fmt != .I444 && fmt != .I422 { 8 } else { 2 }
+        if fmt == .Y800 {
+            assert p.0 == p.1 && p.1 == p.2
+        } else {
+            assert (p.0.to_i32() - 200).abs() <= tol
+            assert (p.1.to_i32() - 100).abs() <= tol
+            assert (p.2.to_i32() - 50).abs() <= tol
+        }
+        assert p.3 == 255
+    }
+    let raw_i420 = f.to_raw(.I420, .Cs709, .Partial)
+    assert raw_i420.planes[0].len() == 16
+    assert raw_i420.planes[1].len() == 4
+    assert raw_i420.planes[2].len() == 4
+    let raw_nv12 = f.to_raw(.NV12, .Cs709, .Partial)
+    assert raw_nv12.planes[1].len() == 8
+    let raw_yuy2 = f.to_raw(.YUY2, .Cs709, .Partial)
+    assert raw_yuy2.planes[0].len() == 32
+    let raw_y800 = f.to_raw(.Y800, .Cs709, .Partial)
+    assert raw_y800.planes[0].len() == 16
+}
+
+test "alpha formats preserve alpha" {
+    let f = Frame.filled(2, 2, 255, 0, 0, 128)
+    let raw = f.to_raw(.I40A, .Cs709, .Full)
+    assert raw.planes.len() == 4
+    assert raw.planes[3][0] == 128
+    let back = raw.to_frame(.Cs709, .Full)
+    assert back.get_pixel(0, 0).3 == 128
+    let a = f.to_raw(.AYUV, .Cs709, .Full)
+    assert a.planes[0][0] == 128
+    let ab = a.to_frame(.Cs709, .Full)
+    assert ab.get_pixel(0, 0).3 == 128
+}
+
+test "scalers" {
+    let f = Frame.new(2, 2)
+    f.set_pixel(0, 0, 255, 0, 0, 255)
+    f.set_pixel(1, 0, 0, 255, 0, 255)
+    f.set_pixel(0, 1, 0, 0, 255, 255)
+    f.set_pixel(1, 1, 255, 255, 255, 255)
+    let area = f.scale(1, 1, .Area)
+    let p = area.get_pixel(0, 0)
+    assert (p.0.to_i32() - 128).abs() <= 2
+    assert (p.1.to_i32() - 128).abs() <= 2
+    assert (p.2.to_i32() - 128).abs() <= 2
+    let up = f.scale(4, 4, .Bilinear)
+    assert up.width == 4 && up.height == 4
+    let n = f.scale(4, 4, .Point)
+    let corner = n.get_pixel(0, 0)
+    assert corner.0 == 255 && corner.1 == 0 && corner.2 == 0
+    let cubic = f.scale(4, 4, .Bicubic)
+    assert cubic.get_pixel(0, 0).0 > 150
+    let lanc = f.scale(4, 4, .Lanczos)
+    assert lanc.width == 4
+    let same = f.scale(2, 2, .Bicubic)
+    assert same.get_pixel(1, 1).0 == 255
+}
+
+test "frame timing" {
+    assert frame_duration_ns(60, 1) == 16_666_666
+    assert frame_duration_ns(30000, 1001) == 33_366_666
+    assert frame_to_ns(60, 60, 1) == 1_000_000_000
+    assert ns_to_frame(1_000_000_000, 60, 1) == 60
+    assert (fps_value(30000, 1001) - 29.97).abs() < 0.01
+}

@@ -1,0 +1,604 @@
+/// BloodOBS command line interface: `bloodobs <command> [options]`.
+/// Commands: studio (default), help, version, list, doctor, render, record,
+/// serve, init, bench.
+namespace bloodobs.app
+
+pub const APP_NAME: str = "BloodOBS"
+pub const APP_VERSION: str = "0.1.0"
+pub const OBS_VERSION: str = "33.0.1"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let cmd = if args.len() > 0 { args[0].clone() } else { "studio" }
+        if cmd == "studio" || cmd == "ui" {
+            return bloodobs.ui.run_studio()
+        }
+        run(args)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+priv fn out_line(text: str) needs { std.sys.Stdio } {
+    let b = Vec.new()
+    b.push_str(text)
+    b.push_byte(10)
+    std.sys.Stdio.write_out(b) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodobs: failed to write to stdout") }
+}
+
+priv fn err_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+// ---------------------------------------------------------------------------
+// Argument helpers
+// ---------------------------------------------------------------------------
+
+/// Value of `--name value` or `--name=value` in the argument list.
+pub fn get_opt(args: Vec<str>, name: str) -> Option<str> {
+    let n = args.len()
+    let prefix = "${name}="
+    for i in 0..n {
+        let a = args[i]
+        if a == name {
+            if i + 1 < n { return .Some(args[i + 1].clone()) }
+        }
+        if a.starts_with(prefix) {
+            let start = name.len() + 1
+            if start <= a.len() { return .Some(a[start..a.len()].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+pub fn opt_u32(args: Vec<str>, name: str, fallback: u32) -> u32 {
+    match get_opt(args, name) {
+        .Some(v) => {
+            let n = std.num.parse_i64(v) catch {
+                std.Malformed { .. } => return fallback,
+                std.Overflow { .. } => return fallback,
+            }
+            if n < 0 { return fallback }
+            if n > 4294967295 { return fallback }
+            n.to_u32()
+        },
+        .None => fallback,
+    }
+}
+
+pub fn opt_i64(args: Vec<str>, name: str, fallback: i64) -> i64 {
+    match get_opt(args, name) {
+        .Some(v) => std.num.parse_i64(v) catch {
+            std.Malformed { .. } => return fallback,
+            std.Overflow { .. } => return fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn opt_f32(args: Vec<str>, name: str, fallback: f32) -> f32 {
+    match get_opt(args, name) {
+        .Some(v) => std.num.parse_f32(v) catch { std.Malformed { .. } => return fallback },
+        .None => fallback,
+    }
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+priv fn round2(x: f64) -> str {
+    let v = (x * 100.0).round() / 100.0
+    "${v}"
+}
+
+priv fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let last: i64 = -1
+    let n = path.len()
+    for i in 0..n {
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' { last = i.to_i64() }
+    }
+    if last > 0 {
+        let dir = path[0..last.to_u64()].clone()
+        if dir.len() > 0 {
+            std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+        }
+    }
+    true
+}
+
+/// Build the working context from `--collection` / `--profile`, falling back
+/// to the built-in demo collection. Returns (context, loaded_from_file).
+pub fn context_from_args(args: Vec<str>) -> (obs.ObsContext, bool) needs { std.sys.Stdio, std.sys.Fs } {
+    let ctx = match get_opt(args, "--collection") {
+        .Some(path) => match bloodobs.load_scene_collection(path) {
+            .Some(c) => c,
+            .None => {
+                err_line("warning: could not load collection '${path}', using demo collection")
+                bloodobs.make_demo_context()
+            },
+        },
+        .None => bloodobs.make_demo_context(),
+    }
+    match get_opt(args, "--profile") {
+        .Some(pp) => {
+            let ok = bloodobs.load_profile_file(mut ctx, pp)
+            if !ok { err_line("warning: could not load profile '${pp}'") }
+        },
+        .None => {},
+    }
+    let was_loaded = get_opt(args, "--collection") is .Some(_)
+    (ctx, was_loaded)
+}
+
+priv fn apply_scene_override(mut ctx: obs.ObsContext, args: Vec<str>) -> bool needs { std.sys.Stdio } {
+    match get_opt(args, "--scene") {
+        .Some(name) => match ctx.find_scene_by_name(name) {
+            .Some(sid) => {
+                ctx.program_scene_id = sid
+                ctx.preview_scene_id = sid
+                true
+            },
+            .None => {
+                err_line("warning: scene '${name}' not found")
+                false
+            },
+        },
+        .None => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+priv fn print_help() needs { std.sys.Stdio } {
+    out_line("BloodOBS ${APP_VERSION} - OBS Studio ${OBS_VERSION} port in Blood")
+    out_line("")
+    out_line("Usage: bloodobs [command] [options]")
+    out_line("")
+    out_line("Commands:")
+    out_line("  studio, ui          Open the OBS Studio style desktop UI (default)")
+    out_line("  list                List modules, sources, filters, transitions, encoders, outputs")
+    out_line("  doctor              Run self-checks (renderer, PNG, H.264, audio, persistence)")
+    out_line("  render              Render one program frame to a PNG file")
+    out_line("                      [--scene NAME] [--width W] [--height H] [--out frame.png]")
+    out_line("  record              Record the program output to a file")
+    out_line("                      [--format mp4|mov|flv|avi|wav|y4m|png|h264|null] [--duration SEC]")
+    out_line("                      [--fps N] [--width W] [--height H] [--out PATH] [--scene NAME]")
+    out_line("                      [--transition NAME] [--no-audio]")
+    out_line("  serve               Run the OBS WebSocket v5 server")
+    out_line("                      [--port 4455] [--password PW] [--max-connections N]")
+    out_line("  init                Write a demo collection.json and profile.json")
+    out_line("                      [--dir DIR]")
+    out_line("  bench               Benchmark the software renderer and H.264 encoder")
+    out_line("                      [--frames N] [--width W] [--height H]")
+    out_line("  version             Print the version")
+    out_line("  help                Print this help")
+    out_line("")
+    out_line("Common options: --collection FILE, --profile FILE")
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let cmd = if args.len() > 0 { args[0].clone() } else { "help" }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_help()
+        return 0
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-v" {
+        out_line("${APP_NAME} ${APP_VERSION} (OBS Studio ${OBS_VERSION} compatible surface)")
+        return 0
+    }
+    if cmd == "list" { return cmd_list() }
+    if cmd == "doctor" { return cmd_doctor() }
+    if cmd == "render" { return cmd_render(args) }
+    if cmd == "record" { return cmd_record(args) }
+    if cmd == "serve" { return cmd_serve(args) }
+    if cmd == "init" { return cmd_init(args) }
+    if cmd == "bench" { return cmd_bench(args) }
+    err_line("Unknown command: '${cmd}'")
+    err_line("Run 'bloodobs help' for usage.")
+    2
+}
+
+pub fn cmd_list() -> u8 needs { std.sys.Stdio } {
+    out_line("${APP_NAME} ${APP_VERSION} - OBS Studio ${OBS_VERSION} compatible modules")
+    out_line("")
+    let modules = obs.builtin_modules()
+    out_line("Modules (${modules.len()}):")
+    for m in modules {
+        out_line("  ${m.id} ${m.version} - ${m.name} (sources ${m.sources.len()}, filters ${m.filters.len()}, transitions ${m.transitions.len()}, encoders ${m.encoders.len()}, outputs ${m.outputs.len()})")
+    }
+    out_line("")
+    let sources = obs.source_type_infos()
+    out_line("Source types (${sources.len()}):")
+    for t in sources {
+        out_line("  ${t.id} - ${t.name}")
+    }
+    out_line("")
+    let filters = obs.filter_type_infos()
+    out_line("Filters (${filters.len()}):")
+    for t in filters {
+        out_line("  ${t.id} - ${t.name}")
+    }
+    out_line("")
+    let transitions = obs.transition_type_infos()
+    out_line("Transitions (${transitions.len()}):")
+    for t in transitions {
+        out_line("  ${t.id} - ${t.name}")
+    }
+    out_line("")
+    let encoders = obs.encoder_infos()
+    out_line("Encoders (${encoders.len()}):")
+    for e in encoders {
+        out_line("  ${e.id} - ${e.name}")
+    }
+    out_line("")
+    let outputs = obs.output_type_infos()
+    out_line("Outputs (${outputs.len()}):")
+    for o in outputs {
+        out_line("  ${o.id} - ${o.name} (.${obs.output_format_extension(o.format)})")
+    }
+    out_line("")
+    let services = obs.service_infos()
+    out_line("Streaming services (${services.len()}):")
+    for s in services {
+        out_line("  ${s.id} - ${s.name}")
+    }
+    out_line("")
+    out_line("WebSocket protocol: ${obs.WS_PROTOCOL_VERSION} (RPC v${obs.WS_RPC_VERSION})")
+    0
+}
+
+pub fn cmd_doctor() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let failed: u32 = 0
+    out_line("BloodOBS doctor")
+    out_line("  version: ${APP_VERSION} (OBS API surface ${OBS_VERSION})")
+    out_line("  modules: ${obs.builtin_modules().len()} builtin")
+    out_line("  source types: ${obs.source_type_infos().len()}, filters: ${obs.filter_type_infos().len()}, transitions: ${obs.transition_type_infos().len()}")
+    out_line("  encoders: ${obs.encoder_infos().len()}, outputs: ${obs.output_type_infos().len()}, services: ${obs.service_infos().len()}")
+    out_line("  websocket: v${obs.WS_PROTOCOL_VERSION} (RPC v${obs.WS_RPC_VERSION})")
+    out_line("")
+    out_line("Self-checks:")
+    // Software renderer.
+    let ctx = bloodobs.make_demo_context()
+    let frame = obs.render_program_frame(mut ctx, 0, 16.6667)
+    let center = frame.get_pixel(960, 540)
+    if frame.width == 1920 && frame.height == 1080 && center.0 == 24 && center.1 == 34 && center.2 == 58 {
+        out_line("  [ok] software renderer (1920x1080 program frame)")
+    } else {
+        out_line("  [FAIL] software renderer (${frame.width}x${frame.height} center ${center.0},${center.1},${center.2})")
+        failed += 1
+    }
+    // PNG encoder.
+    let png = obs.encode_png_frame(frame)
+    if png.len() > 8 && png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4e && png[3] == 0x47 {
+        out_line("  [ok] PNG encoder (${png.len()} bytes for 1920x1080)")
+    } else {
+        out_line("  [FAIL] PNG encoder")
+        failed += 1
+    }
+    // H.264 Baseline I_PCM encoder + SPS parser.
+    let h264 = obs.h264_encode_frame(frame, .Cs709, .Partial)
+    let sps_ok = match obs.h264_parse_sps(h264.sps) {
+        .Some(d) => d.0 == 1920 && d.1 == 1080,
+        .None => false,
+    }
+    if sps_ok && h264.idr.len() > 0 && h264.pps.len() > 0 {
+        out_line("  [ok] H.264 I_PCM encoder (SPS ${h264.sps.len()} B, PPS ${h264.pps.len()} B, IDR ${h264.idr.len()} B)")
+    } else {
+        out_line("  [FAIL] H.264 encoder")
+        failed += 1
+    }
+    // Audio mixer.
+    let audio = obs.mix_program_audio(mut ctx, 4800)
+    let peak = audio.peak()
+    if audio.frames == 4800 && peak > 0.01 {
+        out_line("  [ok] audio mixer (4800 frames, peak ${round2(peak.to_f64())})")
+    } else {
+        out_line("  [FAIL] audio mixer (frames ${audio.frames}, peak ${round2(peak.to_f64())})")
+        failed += 1
+    }
+    // Audio tone + WAV round trip.
+    let tone = obs.AudioBuffer.tone(48000, .Stereo, 4800, 440.0, 0.5, .Sine, 0.0)
+    let wav = obs.wav_pack_pcm16(48000, 2, tone.to_packed_s16())
+    let decoded = obs.wav_decode(wav)
+    let wav_ok = match decoded {
+        .Some(d) => d.frames == 4800 && d.sample_rate == 48000,
+        .None => false,
+    }
+    if wav_ok {
+        out_line("  [ok] WAV encode/decode round trip")
+    } else {
+        out_line("  [FAIL] WAV round trip")
+        failed += 1
+    }
+    // Scene collection round trip.
+    let json = bloodobs.collection_to_json(ctx)
+    let round = match bloodobs.collection_from_json(json) {
+        .Some(c) => c.scenes.len() == ctx.scenes.len() && c.sources.len() == ctx.sources.len(),
+        .None => false,
+    }
+    if round {
+        out_line("  [ok] scene collection JSON round trip (${ctx.sources.len()} sources, ${ctx.scenes.len()} scenes)")
+    } else {
+        out_line("  [FAIL] scene collection JSON round trip")
+        failed += 1
+    }
+    // WebSocket auth vectors.
+    let accept = obs.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let auth = obs.ws_auth_string("supersecret", "saltsalt", "challenge123")
+    if accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" && auth == "fEtA2ENrQ6mVHggD20xncSqjyUP2yKBdl8WZNSS9f5Q=" {
+        out_line("  [ok] WebSocket v5 handshake and auth vectors")
+    } else {
+        out_line("  [FAIL] WebSocket handshake/auth vectors")
+        failed += 1
+    }
+    out_line("")
+    if failed == 0 {
+        out_line("All checks passed.")
+        0
+    } else {
+        out_line("${failed} check(s) failed.")
+        1
+    }
+}
+
+pub fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let (ctx, _) = context_from_args(args)
+    let w = opt_u32(args, "--width", 0)
+    let h = opt_u32(args, "--height", 0)
+    if w > 0 && h > 0 {
+        let v = ctx.video.clone()
+        v.output_width = std.num.clamp(w.to_i32(), 2, 16384).to_u32()
+        v.output_height = std.num.clamp(h.to_i32(), 2, 16384).to_u32()
+        ctx.set_video_settings(v)
+    }
+    let _ = apply_scene_override(mut ctx, args)
+    let tick = opt_i64(args, "--tick", 0)
+    let frame = obs.render_program_frame(mut ctx, if tick < 0 { 0 } else { tick.to_u64() }, 16.6667)
+    let out_path = get_opt(args, "--out") ?? "frame.png"
+    if !ensure_parent_dir(out_path) {
+        err_line("Could not create output directory for ${out_path}")
+        return 1
+    }
+    if obs.save_png_frame(out_path, frame) {
+        out_line("Rendered ${frame.width}x${frame.height} PNG -> ${out_path}")
+        0
+    } else {
+        err_line("Failed to write ${out_path}")
+        1
+    }
+}
+
+pub fn cmd_record(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let (ctx, _) = context_from_args(args)
+    let format_name = get_opt(args, "--format") ?? "mp4"
+    let format = obs.output_format_from_name(format_name)
+    let ext = obs.output_format_extension(format)
+    let out_path = get_opt(args, "--out") ?? "recording.${ext}".clone()
+    let fps = std.num.clamp(opt_u32(args, "--fps", ctx.video.fps_num).to_i32(), 1, 240).to_u32()
+    let w = opt_u32(args, "--width", ctx.video.output_width)
+    let h = opt_u32(args, "--height", ctx.video.output_height)
+    let v = ctx.video.clone()
+    v.output_width = std.num.clamp(w.to_i32(), 2, 16384).to_u32()
+    v.output_height = std.num.clamp(h.to_i32(), 2, 16384).to_u32()
+    v.fps_num = fps
+    v.fps_den = 1
+    ctx.set_video_settings(v)
+    let _ = apply_scene_override(mut ctx, args)
+    match get_opt(args, "--transition") {
+        .Some(name) => match ctx.find_transition_by_name(name) {
+            .Some(tid) => { let _ = ctx.set_active_transition(tid) },
+            .None => err_line("warning: transition '${name}' not found"),
+        },
+        .None => {},
+    }
+    let dur_s = opt_f32(args, "--duration", 1.0)
+    let dur_clamped = dur_s
+    if dur_clamped < 0.01 { dur_clamped = 0.01 }
+    if dur_clamped > 3600.0 { dur_clamped = 3600.0 }
+    let audio_none = has_flag(args, "--no-audio") || (get_opt(args, "--audio") ?? "").lower() == "none"
+    let frames_f = dur_clamped * fps.to_f32()
+    let frames_n = frames_f.round().to_i64()
+    let dt = 1000.0 / fps.to_f32()
+    if format == .PngSequence {
+        std.sys.Fs.make_dir_all(out_path) catch {
+            std.sys.IoError { .. } => {
+                err_line("Could not create output directory ${out_path}")
+                return 1
+            },
+        }
+    } else if format != .Null {
+        if !ensure_parent_dir(out_path) {
+            err_line("Could not create output directory for ${out_path}")
+            return 1
+        }
+    }
+    let video_none = format == .Wav || format == .Null
+    let r = obs.start_recording(ctx, format, out_path)
+    let i: i64 = 0
+    while i < frames_n {
+        if !video_none {
+            let frame = obs.render_program_frame(mut ctx, ctx.tick, dt)
+            let _ = r.push_video(frame)
+        }
+        if !audio_none {
+            let af = ((ctx.audio.sample_rate.to_f32() * dt) / 1000.0).round().to_i64()
+            let audio = obs.mix_program_audio(mut ctx, if af < 0 { 0 } else { af.to_u32() })
+            let _ = r.push_audio(audio)
+        }
+        ctx.advance(dt)
+        i += 1
+    }
+    let wrote_file = r.finish_file()
+    let ms = r.duration_ms()
+    let file_bytes = if format == .PngSequence || format == .Null {
+        0
+    } else {
+        file_size(out_path)
+    }
+    let wrote = wrote_file || format == .Null
+    if wrote {
+        out_line("Recorded ${format_name} ${r.width}x${r.height} @ ${fps} fps")
+        out_line("  frames: ${r.frames} video, ${r.audio_frames} audio samples (${ms} ms)")
+        out_line("  bytes: ${r.video_bytes} video, ${r.audio_bytes} audio, ${file_bytes} container")
+        out_line("  output: ${out_path}")
+        0
+    } else {
+        err_line("Failed to write ${out_path}")
+        1
+    }
+}
+
+pub fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let (ctx, _) = context_from_args(args)
+    let port = opt_u32(args, "--port", 4455).to_u16()
+    let password = get_opt(args, "--password") ?? ""
+    let max_conn = opt_u32(args, "--max-connections", 0).to_u64()
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_octets([127u8, 0, 0, 1]), port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 8 }) catch {
+        std.sys.IoError { .. } => {
+            err_line("Could not listen on port ${port}")
+            return 1
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0 }
+    let auth_state = if password.len() > 0 { "enabled" } else { "disabled" }
+    out_line("BloodOBS WebSocket server listening on ws://127.0.0.1:${bound}")
+    out_line("  protocol v${obs.WS_PROTOCOL_VERSION}, RPC v${obs.WS_RPC_VERSION}, authentication ${auth_state}")
+    let handled: u64 = 0
+    while max_conn == 0 || handled < max_conn {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        let msgs = obs.ws_handle_connection(mut ctx, fd, password, 0)
+        std.sys.Net.close_quiet(move fd)
+        handled += 1
+        out_line("  connection ${handled}: ${msgs} message(s)")
+    }
+    0
+}
+
+pub fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let dir = get_opt(args, "--dir") ?? "."
+    if dir != "." {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => {
+                err_line("Could not create directory ${dir}")
+                return 1
+            },
+        }
+    }
+    let ctx = bloodobs.make_demo_context()
+    let cpath = "${dir}/collection.json"
+    let ppath = "${dir}/profile.json"
+    let ok1 = bloodobs.save_scene_collection(ctx, cpath)
+    let ok2 = bloodobs.save_profile(ctx, ppath)
+    if ok1 && ok2 {
+        out_line("Wrote ${cpath}")
+        out_line("Wrote ${ppath}")
+        0
+    } else {
+        err_line("Could not write to ${dir}")
+        1
+    }
+}
+
+pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let frames = opt_u32(args, "--frames", 20)
+    let w = std.num.clamp(opt_u32(args, "--width", 1280).to_i32(), 16, 16384).to_u32()
+    let h = std.num.clamp(opt_u32(args, "--height", 720).to_i32(), 16, 16384).to_u32()
+    let ctx = bloodobs.make_demo_context()
+    let v = ctx.video.clone()
+    v.output_width = w
+    v.output_height = h
+    v.fps_num = 30
+    v.fps_den = 1
+    ctx.set_video_settings(v)
+    // Warm up once so lazy buffers are not counted.
+    let warm = obs.render_program_frame(mut ctx, 0, 33.333)
+    let _ = warm.data.len()
+    let timer = std.time.Timer.start()
+    let i: u32 = 0
+    let total_bytes: u64 = 0
+    while i < frames {
+        let frame = obs.render_program_frame(mut ctx, i.to_u64(), 33.333)
+        total_bytes += frame.data.len()
+        i += 1
+    }
+    let render_ms = timer.elapsed_ms()
+    let frame0 = obs.render_program_frame(mut ctx, 0, 33.333)
+    let timer2 = std.time.Timer.start()
+    let h264 = obs.h264_encode_frame(frame0, .Cs709, .Partial)
+    let enc_ms = timer2.elapsed_ms()
+    let r_per = render_ms.to_f64() / frames.to_f64()
+    let fps = if render_ms > 0 { (frames.to_f64() * 1000.0) / render_ms.to_f64() } else { 0.0 }
+    out_line("BloodOBS benchmark: ${frames} frames at ${w}x${h} (software compositor)")
+    out_line("  render: ${render_ms} ms total, ${round2(r_per)} ms/frame, ${round2(fps)} fps")
+    out_line("  frame traffic: ${total_bytes} bytes (${w.to_u64() * h.to_u64() * 4} bytes/frame RGBA)")
+    out_line("  H.264 I_PCM: ${enc_ms} ms for 1 frame, SPS ${h264.sps.len()} B, PPS ${h264.pps.len()} B, IDR ${h264.idr.len()} B")
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "cli argument parsing helpers" {
+    let args: Vec<str> = ["bloodobs", "record", "--format", "mp4", "--duration=2.5", "--fps", "30", "--no-audio"]
+    assert get_opt(args, "--format") == .Some("mp4")
+    assert get_opt(args, "--duration") == .Some("2.5")
+    assert get_opt(args, "--missing") is .None
+    assert opt_u32(args, "--fps", 60) == 30
+    assert opt_u32(args, "--width", 1920) == 1920
+    assert opt_f32(args, "--duration", 1.0) == 2.5
+    assert opt_f32(args, "--other", 1.5) == 1.5
+    assert has_flag(args, "--no-audio")
+    assert !has_flag(args, "--audio")
+    assert opt_i64(args, "--fps", 0) == 30
+    assert opt_u32(args, "--fps", 60) == 30
+    let bad: Vec<str> = ["bloodobs", "--fps", "abc", "--width", "-4"]
+    assert opt_u32(bad, "--fps", 60) == 60
+    assert opt_u32(bad, "--width", 1920) == 1920
+}
+
+test "cli render, record and init on an in-memory filesystem" {
+    provide { std.sys.MemFs(), std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/work") catch { std.sys.IoError { .. } => { assert false } }
+        let init_args: Vec<str> = ["bloodobs", "init", "--dir", "/work/init"]
+        assert cmd_init(init_args) == 0
+        let exists = std.sys.Fs.exists("/work/init/collection.json") catch { std.sys.IoError { .. } => false }
+        assert exists
+        // Render from the saved collection with explicit size and scene.
+        let render_args: Vec<str> = ["bloodobs", "render", "--collection", "/work/init/collection.json", "--scene", "Intro", "--width", "320", "--height", "180", "--out", "/work/out/intro.png"]
+        assert cmd_render(render_args) == 0
+        let png = std.sys.Fs.read("/work/out/intro.png") catch { std.sys.IoError { .. } => Vec.new() }
+        assert png.len() > 100 && png[0] == 0x89 && png[1] == 0x50
+        // Record MP4 from the demo collection.
+        let rec_args: Vec<str> = ["bloodobs", "record", "--format", "mp4", "--duration", "0.2", "--fps", "10", "--width", "160", "--height", "90", "--out", "/work/out/clip.mp4"]
+        assert cmd_record(rec_args) == 0
+        let mp4 = std.sys.Fs.read("/work/out/clip.mp4") catch { std.sys.IoError { .. } => Vec.new() }
+        assert mp4.len() > 100
+        assert std.text.contains(std.text.from_utf8_lossy(mp4[0..16].to_vec()), "ftyp")
+        // Record WAV (audio only) and check the RIFF header.
+        let wav_args: Vec<str> = ["bloodobs", "record", "--format", "wav", "--duration", "0.2", "--fps", "10", "--out", "/work/out/clip.wav"]
+        assert cmd_record(wav_args) == 0
+        let wav = std.sys.Fs.read("/work/out/clip.wav") catch { std.sys.IoError { .. } => Vec.new() }
+        assert wav.len() > 44 && wav[0] == 0x52 && wav[1] == 0x49 && wav[2] == 0x46 && wav[3] == 0x46
+        // Unknown command returns 2.
+        let bad: Vec<str> = ["bloodobs", "frobnicate"]
+        assert run(bad) == 2
+    }
+}

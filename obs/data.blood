@@ -1,0 +1,635 @@
+/// Dynamic settings store mirroring obs_data_t (libobs/obs-data.c).
+/// Values are ordered key/value entries that round-trip through JSON.
+namespace obs
+
+pub struct DataEntry {
+    pub key: str
+    pub value: DataValue
+}
+
+pub enum DataValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Array(Vec<DataValue>)
+    Object(Data)
+}
+
+/// Error raised by `Data.from_json`.
+pub struct JsonError {
+    pub at: u64
+    pub message: str
+}
+
+impl std.Show for JsonError {
+    pub fn show(e: JsonError, mut s: str) {
+        s.push("json error at ${e.at}: ${e.message}")
+    }
+}
+
+/// Ordered settings map (obs_data_t).
+pub struct Data {
+    pub entries: Vec<DataEntry> = Vec.new()
+}
+
+pub fn Data.new() -> Data { Data {} }
+
+pub fn Data.len(d: Data) -> u64 { d.entries.len() }
+
+pub fn Data.is_empty(d: Data) -> bool { d.entries.is_empty() }
+
+priv fn entry_index(d: Data, key: str) -> Option<u64> {
+    for i in 0..d.entries.len() {
+        if d.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Data.has(d: Data, key: str) -> bool { entry_index(d, key).is_some() }
+
+pub fn Data.set_value(mut d: Data, key: str, move value: DataValue) {
+    match entry_index(d, key) {
+        .Some(i) => { d.entries[i].value = value },
+        .None => { d.entries.push(DataEntry { key: key.clone(), value }) },
+    }
+}
+
+pub fn Data.get_value_cloned(d: Data, key: str) -> Option<DataValue> {
+    match entry_index(d, key) {
+        .Some(i) => .Some(d.entries[i].value.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Data.set_bool(mut d: Data, key: str, v: bool) { d.set_value(key, .Bool(v)) }
+pub fn Data.set_int(mut d: Data, key: str, v: i64) { d.set_value(key, .Int(v)) }
+pub fn Data.set_double(mut d: Data, key: str, v: f64) { d.set_value(key, .Float(v)) }
+pub fn Data.set_string(mut d: Data, key: str, v: str) { d.set_value(key, .Str(v.clone())) }
+pub fn Data.set_obj(mut d: Data, key: str, move v: Data) { d.set_value(key, .Object(v)) }
+pub fn Data.set_array(mut d: Data, key: str, move v: Vec<DataValue>) { d.set_value(key, .Array(v)) }
+pub fn Data.set_null(mut d: Data, key: str) { d.set_value(key, .Null) }
+
+pub fn Data.remove(mut d: Data, key: str) -> bool {
+    match entry_index(d, key) {
+        .Some(i) => {
+            let _ = d.entries.remove(i) ?? DataEntry { key: "", value: .Null }
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn Data.keys(d: Data) -> Vec<str> {
+    let out = Vec.with_capacity<str>(d.entries.len())
+    for e in d.entries { out.push(e.key.clone()) }
+    out
+}
+
+pub fn Data.get_bool(d: Data, key: str) -> bool {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Bool(v) => v,
+            .Int(v) => v != 0,
+            .Float(v) => v != 0.0,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn Data.get_bool_or(d: Data, key: str, fallback: bool) -> bool {
+    match d.get_value_cloned(key) {
+        .Some(.Bool(v)) => v,
+        _ => fallback,
+    }
+}
+
+pub fn Data.get_int(d: Data, key: str) -> i64 {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Int(v) => v,
+            .Float(v) => v.to_i64(),
+            .Bool(v) => if v { 1 } else { 0 },
+            .Str(v) => std.num.parse_i64(v.trim()) ?? 0,
+            _ => 0,
+        },
+        .None => 0,
+    }
+}
+
+pub fn Data.get_int_or(d: Data, key: str, fallback: i64) -> i64 {
+    match entry_index(d, key) {
+        .Some(_) => d.get_int(key),
+        .None => fallback,
+    }
+}
+
+pub fn Data.get_double(d: Data, key: str) -> f64 {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Float(v) => v,
+            .Int(v) => v.to_f64(),
+            .Bool(v) => if v { 1.0 } else { 0.0 },
+            .Str(v) => std.num.parse_f64(v.trim()) ?? 0.0,
+            _ => 0.0,
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn Data.get_double_or(d: Data, key: str, fallback: f64) -> f64 {
+    match entry_index(d, key) {
+        .Some(_) => d.get_double(key),
+        .None => fallback,
+    }
+}
+
+pub fn Data.get_string(d: Data, key: str) -> str {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Str(v) => v.clone(),
+            .Int(v) => std.text.show(v),
+            .Float(v) => std.text.show(v),
+            .Bool(v) => if v { "true" } else { "false" },
+            _ => "",
+        },
+        .None => "",
+    }
+}
+
+pub fn Data.get_string_or(d: Data, key: str, fallback: str) -> str {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Str(v) => v.clone(),
+            _ => fallback.clone(),
+        },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn Data.get_obj(d: Data, key: str) -> Data {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Object(v) => v.clone(),
+            _ => Data.new(),
+        },
+        .None => Data.new(),
+    }
+}
+
+pub fn Data.get_obj_or(d: Data, key: str, fallback: Data) -> Data {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Object(v) => v.clone(),
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn Data.get_array(d: Data, key: str) -> Vec<DataValue> {
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Array(v) => v.clone(),
+            _ => Vec.new(),
+        },
+        .None => Vec.new(),
+    }
+}
+
+pub fn Data.get_string_array(d: Data, key: str) -> Vec<str> {
+    let out = Vec.new()
+    match entry_index(d, key) {
+        .Some(i) => match d.entries[i].value {
+            .Array(items) => {
+                for item in items {
+                    match item {
+                        .Str(s) => out.push(s.clone()),
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    out
+}
+
+pub fn Data.set_string_array(mut d: Data, key: str, items: Vec<str>) {
+    let arr = Vec.with_capacity<DataValue>(items.len())
+    for s in items { arr.push(.Str(s.clone())) }
+    d.set_array(key, move arr)
+}
+
+/// Set defaults without overwriting values already present (obs_data_set_default_*).
+pub fn Data.set_default_bool(mut d: Data, key: str, v: bool) {
+    if !d.has(key) { d.set_bool(key, v) }
+}
+
+pub fn Data.set_default_int(mut d: Data, key: str, v: i64) {
+    if !d.has(key) { d.set_int(key, v) }
+}
+
+pub fn Data.set_default_double(mut d: Data, key: str, v: f64) {
+    if !d.has(key) { d.set_double(key, v) }
+}
+
+pub fn Data.set_default_string(mut d: Data, key: str, v: str) {
+    if !d.has(key) { d.set_string(key, v) }
+}
+
+/// Copy every key of `other` into `d`, replacing existing values (obs_data_apply).
+pub fn Data.apply(mut d: Data, other: Data) {
+    for e in other.entries {
+        d.set_value(e.key, e.value.clone())
+    }
+}
+
+/// Return a copy of `d` with `other` applied on top.
+pub fn Data.with(d: Data, other: Data) -> Data {
+    let out = d.clone()
+    out.apply(other)
+    out
+}
+
+/// Drop every key (obs_data_clear).
+pub fn Data.clear(mut d: Data) { d.entries.clear() }
+
+/// JSON serialization of this settings object.
+pub fn Data.to_json(d: Data) -> str {
+    let out = ""
+    push_json_object(mut out, d)
+    out
+}
+
+priv fn push_json_string(mut out: str, s: str) {
+    let digits: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let buf: Vec<u8> = [34]
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { buf.push('\\'); buf.push('"') }
+        else if b == '\\' { buf.push('\\'); buf.push('\\') }
+        else if b == '\n' { buf.push('\\'); buf.push('n') }
+        else if b == '\r' { buf.push('\\'); buf.push('r') }
+        else if b == '\t' { buf.push('\\'); buf.push('t') }
+        else if b == 0x08 { buf.push('\\'); buf.push('b') }
+        else if b == 0x0c { buf.push('\\'); buf.push('f') }
+        else if b < 0x20 {
+            buf.push('\\')
+            buf.push('u')
+            buf.push('0')
+            buf.push('0')
+            let hi = digits[(b >> 4).to_u64()]
+            let lo = digits[(b & 0x0f).to_u64()]
+            buf.push(hi.byte(0))
+            buf.push(lo.byte(0))
+        } else {
+            buf.push(b)
+        }
+    }
+    buf.push(34)
+    out.push(std.text.from_utf8(buf) ?? "\"\"")
+}
+
+priv fn push_json_value(mut out: str, v: DataValue) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            if x.is_nan() || x.is_infinite() { out.push("null") }
+            else { out.push(std.text.show(x)) }
+        },
+        .Str(s) => push_json_string(mut out, s),
+        .Array(items) => {
+            out.push("[")
+            let first = true
+            for item in items {
+                if !first { out.push(",") }
+                first = false
+                push_json_value(mut out, item)
+            }
+            out.push("]")
+        },
+        .Object(obj) => push_json_object(mut out, obj),
+    }
+}
+
+priv fn push_json_object(mut out: str, d: Data) {
+    out.push("{")
+    let first = true
+    for e in d.entries {
+        if !first { out.push(",") }
+        first = false
+        push_json_string(mut out, e.key)
+        out.push(":")
+        push_json_value(mut out, e.value)
+    }
+    out.push("}")
+}
+
+/// Parse a JSON object into a settings store.
+pub fn Data.from_json(text: str) -> Data fails { JsonError } {
+    let p = Parser { src: text.clone(), pos: 0 }
+    p.skip_ws()
+    let v = p.parse_value()?
+    p.skip_ws()
+    if p.pos != p.src.len() { fail JsonError { at: p.pos, message: "trailing characters" } }
+    match v {
+        .Object(obj) => obj,
+        _ => fail JsonError { at: 0, message: "expected a JSON object" },
+    }
+}
+
+/// Parse any JSON value into a `DataValue`.
+pub fn parse_json_value(text: str) -> DataValue fails { JsonError } {
+    let p = Parser { src: text.clone(), pos: 0 }
+    p.skip_ws()
+    let v = p.parse_value()?
+    p.skip_ws()
+    if p.pos != p.src.len() { fail JsonError { at: p.pos, message: "trailing characters" } }
+    v
+}
+
+priv struct Parser {
+    src: str
+    pos: u64
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u8> {
+    if p.pos < p.src.len() { .Some(p.src.byte(p.pos)) } else { .None }
+}
+
+priv fn Parser.skip_ws(mut p: Parser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { p.pos += 1 } else { break }
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, lit: str) fails { JsonError } {
+    for i in 0..lit.len() {
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != lit.byte(i) {
+            fail JsonError { at: p.pos, message: "invalid literal" }
+        }
+        p.pos += 1
+    }
+}
+
+priv fn Parser.parse_value(mut p: Parser) -> DataValue fails { JsonError } {
+    p.skip_ws()
+    let b = match p.peek() {
+        .Some(c) => c,
+        .None => fail JsonError { at: p.pos, message: "unexpected end of input" },
+    }
+    match b {
+        '"' => .Str(p.parse_string()?),
+        '{' => .Object(p.parse_object()?),
+        '[' => .Array(p.parse_array()?),
+        't' => { p.expect("true")?; .Bool(true) },
+        'f' => { p.expect("false")?; .Bool(false) },
+        'n' => { p.expect("null")?; .Null },
+        c if c == '-' || (c >= '0' && c <= '9') => p.parse_number()?,
+        _ => fail JsonError { at: p.pos, message: "unexpected character" },
+    }
+}
+
+priv fn Parser.parse_object(mut p: Parser) -> Data fails { JsonError } {
+    p.pos += 1
+    let d = Data.new()
+    p.skip_ws()
+    if p.peek() is .Some(c) && c == '}' { p.pos += 1; return d }
+    while true {
+        p.skip_ws()
+        if p.peek() != .Some('"') { fail JsonError { at: p.pos, message: "expected object key" } }
+        let key = p.parse_string()?
+        p.skip_ws()
+        if p.peek() != .Some(':') { fail JsonError { at: p.pos, message: "expected ':'" } }
+        p.pos += 1
+        let v = p.parse_value()?
+        d.set_value(key, v)
+        p.skip_ws()
+        match p.peek() {
+            .Some(',') => { p.pos += 1 },
+            .Some('}') => { p.pos += 1; return d },
+            _ => fail JsonError { at: p.pos, message: "expected ',' or '}'" },
+        }
+    }
+    d
+}
+
+priv fn Parser.parse_array(mut p: Parser) -> Vec<DataValue> fails { JsonError } {
+    p.pos += 1
+    let items = Vec.new()
+    p.skip_ws()
+    if p.peek() is .Some(c) && c == ']' { p.pos += 1; return items }
+    while true {
+        let v = p.parse_value()?
+        items.push(v)
+        p.skip_ws()
+        match p.peek() {
+            .Some(',') => { p.pos += 1 },
+            .Some(']') => { p.pos += 1; return items },
+            _ => fail JsonError { at: p.pos, message: "expected ',' or ']'" },
+        }
+    }
+    items
+}
+
+priv fn Parser.parse_string(mut p: Parser) -> str fails { JsonError } {
+    let start = p.pos
+    p.pos += 1
+    let out = Vec.new()
+    while true {
+        if p.pos >= p.src.len() { fail JsonError { at: start, message: "unterminated string" } }
+        let b = p.src.byte(p.pos)
+        p.pos += 1
+        if b == '"' { break }
+        if b == '\\' {
+            if p.pos >= p.src.len() { fail JsonError { at: p.pos, message: "unterminated escape" } }
+            let e = p.src.byte(p.pos)
+            p.pos += 1
+            match e {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push(0x08),
+                'f' => out.push(0x0c),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let cp = p.parse_hex4()?
+                    let code = cp
+                    if cp >= 0xd800 && cp <= 0xdbff {
+                        if p.pos + 1 < p.src.len() && p.src.byte(p.pos) == '\\' && p.src.byte(p.pos + 1) == 'u' {
+                            p.pos += 2
+                            let lo = p.parse_hex4()?
+                            if lo >= 0xdc00 && lo <= 0xdfff {
+                                code = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                            }
+                        }
+                    }
+                    push_utf8(mut out, code)
+                },
+                _ => fail JsonError { at: p.pos, message: "bad escape" },
+            }
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8(out) catch {
+        std.Malformed { .. } => fail JsonError { at: start, message: "invalid UTF-8 string" },
+    }
+}
+
+priv fn Parser.parse_hex4(mut p: Parser) -> u32 fails { JsonError } {
+    let v: u32 = 0
+    for _ in 0..4 {
+        if p.pos >= p.src.len() { fail JsonError { at: p.pos, message: "short \\u escape" } }
+        let b = p.src.byte(p.pos)
+        p.pos += 1
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+            else { fail JsonError { at: p.pos, message: "bad hex digit" } }
+        v = (v << 4) | d
+    }
+    v
+}
+
+priv fn Parser.parse_number(mut p: Parser) -> DataValue fails { JsonError } {
+    let start = p.pos
+    if p.peek() == .Some('-') { p.pos += 1 }
+    let int_digits = p.consume_digits()
+    if int_digits == 0 { fail JsonError { at: start, message: "bad number" } }
+    let is_float = false
+    if p.peek() == .Some('.') {
+        p.pos += 1
+        if p.consume_digits() == 0 { fail JsonError { at: start, message: "bad fraction" } }
+        is_float = true
+    }
+    if p.peek() is .Some(c) && (c == 'e' || c == 'E') {
+        p.pos += 1
+        if p.peek() is .Some(s) && (s == '+' || s == '-') { p.pos += 1 }
+        if p.consume_digits() == 0 { fail JsonError { at: start, message: "bad exponent" } }
+        is_float = true
+    }
+    let text = p.src[start..p.pos]
+    if is_float {
+        let f = std.num.parse_f64(text) catch {
+            std.Malformed { .. } => fail JsonError { at: start, message: "bad float" },
+        }
+        .Float(f)
+    } else {
+        let n = std.num.parse_i64(text) catch {
+            std.Malformed { .. } => return .Float(std.num.parse_f64(text) ?? 0.0),
+            std.Overflow { .. } => return .Float(std.num.parse_f64(text) ?? 0.0),
+        }
+        .Int(n)
+    }
+}
+
+priv fn Parser.consume_digits(mut p: Parser) -> u64 {
+    let n = 0
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b >= '0' && b <= '9' { p.pos += 1; n += 1 } else { break }
+    }
+    n
+}
+
+priv fn push_utf8(mut out: Vec<u8>, code: u32) {
+    if code < 0x80 { out.push(code.to_u8()) }
+    else if code < 0x800 {
+        out.push((0xc0 | (code >> 6)).to_u8())
+        out.push((0x80 | (code & 0x3f)).to_u8())
+    } else if code < 0x10000 {
+        out.push((0xe0 | (code >> 12)).to_u8())
+        out.push((0x80 | ((code >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (code & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (code >> 18)).to_u8())
+        out.push((0x80 | ((code >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((code >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (code & 0x3f)).to_u8())
+    }
+}
+
+test "data getters, defaults and replacement" {
+    let d = Data.new()
+    d.set_default_int("width", 1920)
+    d.set_default_int("width", 100)
+    d.set_bool("enabled", true)
+    d.set_double("volume", 1.5)
+    d.set_string("name", "Color Source")
+    assert d.get_int("width") == 1920
+    assert d.get_bool("enabled")
+    assert d.get_double("volume") == 1.5
+    assert d.get_string("name") == "Color Source"
+    assert d.get_int_or("missing", 7) == 7
+    assert d.get_string_or("missing", "fallback") == "fallback"
+    d.set_int("width", 400)
+    assert d.get_int("width") == 400
+    assert d.len() == 4
+    assert d.remove("enabled") && !d.has("enabled")
+}
+
+test "data json round trip with nesting and escapes" {
+    let d = Data.new()
+    d.set_string("name", "Scene \"One\"\nline2")
+    d.set_int("width", 1920)
+    d.set_double("volume", 0.75)
+    d.set_bool("muted", false)
+    let arr = Vec.new<DataValue>()
+    arr.push(.Str("a"))
+    arr.push(.Int(2))
+    arr.push(.Bool(true))
+    arr.push(.Null)
+    d.set_array("items", arr)
+    let inner = Data.new()
+    inner.set_string("file", "C:\\images\\logo.png")
+    inner.set_int("index", 3)
+    d.set_obj("nested", move inner)
+
+    let text = d.to_json()
+    let back = Data.from_json(text)?
+    assert back.get_string("name") == "Scene \"One\"\nline2"
+    assert back.get_int("width") == 1920
+    assert back.get_double("volume") == 0.75
+    assert !back.get_bool("muted")
+    assert back.get_array("items").len() == 4
+    assert back.get_obj("nested").get_string("file") == "C:\\images\\logo.png"
+    assert back.get_obj("nested").get_int("index") == 3
+    assert back.get_obj("missing").is_empty()
+}
+
+test "unicode escapes and malformed json" {
+    let v = parse_json_value("\"\\u0041\\u00e9\\u2603\"")?
+    match v {
+        .Str(s) => assert s == "Aé☃",
+        _ => assert false,
+    }
+    let bad = try { let _ = Data.from_json("{\"a\": }")?; false } catch { JsonError { .. } => true }
+    assert bad
+    let bad2 = try { let _ = Data.from_json("[1, 2]")?; false } catch { JsonError { .. } => true }
+    assert bad2
+}
+
+test "data apply and string arrays" {
+    let base = Data.new()
+    base.set_int("a", 1)
+    base.set_string("b", "x")
+    let over = Data.new()
+    over.set_int("a", 2)
+    let merged = base.with(over)
+    assert merged.get_int("a") == 2
+    assert merged.get_string("b") == "x"
+    let names: Vec<str> = ["one", "two"]
+    merged.set_string_array("names", names)
+    assert merged.get_string_array("names").len() == 2
+    assert merged.get_string_array("names")[1] == "two"
+}

@@ -1,0 +1,279 @@
+/// Property lists mirroring obs_properties_t (libobs/obs-properties.c).
+/// Used by the frontend dialogs, CLI inspection and documentation.
+namespace obs
+
+@derive(Copy, Eq, Show)
+pub enum PropertyType {
+    Bool
+    Int
+    Float
+    Text
+    List
+    Color
+    Font
+    Path
+    Button
+    EditableList
+}
+
+@derive(Copy, Eq, Show)
+pub enum ListType {
+    Dropdown
+    Checkbox
+    Editable
+}
+
+pub struct PropertyItem {
+    pub value: str
+    pub name: str
+    pub enabled: bool = true
+    pub hidden: bool = false
+}
+
+pub struct Property {
+    pub name: str
+    pub description: str
+    pub kind: PropertyType
+    pub default_bool: bool = false
+    pub default_int: i64 = 0
+    pub default_float: f64 = 0.0
+    pub default_string: str = ""
+    pub min_int: i64 = 0
+    pub max_int: i64 = 0
+    pub step_int: i64 = 1
+    pub min_float: f64 = 0.0
+    pub max_float: f64 = 0.0
+    pub step_float: f64 = 1.0
+    pub list_type: ListType = .Dropdown
+    pub items: Vec<PropertyItem> = Vec.new()
+    pub visible: bool = true
+    pub enabled: bool = true
+    pub mask_input: bool = false
+    pub filter: str = ""
+    pub multiline: bool = false
+}
+
+pub struct Properties {
+    pub items: Vec<Property> = Vec.new()
+}
+
+pub fn Properties.new() -> Properties { Properties {} }
+
+pub fn Properties.len(p: Properties) -> u64 { p.items.len() }
+
+priv fn find_prop(p: Properties, name: str) -> Option<u64> {
+    for i in 0..p.items.len() {
+        if p.items[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Properties.get_view(p: Properties, name: str) -> Option<Property> {
+    match find_prop(p, name) {
+        .Some(i) => .Some(p.items[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn Properties.has(p: Properties, name: str) -> bool { find_prop(p, name).is_some() }
+
+priv fn Properties.push_prop(mut p: Properties, move prop: Property) {
+    p.items.push(prop)
+}
+
+pub fn Properties.add_bool(mut p: Properties, name: str, description: str, default: bool) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Bool, default_bool: default })
+}
+
+pub fn Properties.add_int(mut p: Properties, name: str, description: str, default: i64, min: i64, max: i64) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Int, default_int: default, min_int: min, max_int: max, step_int: 1 })
+}
+
+pub fn Properties.add_int_slider(mut p: Properties, name: str, description: str, default: i64, min: i64, max: i64, step: i64) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Int, default_int: default, min_int: min, max_int: max, step_int: step })
+}
+
+pub fn Properties.add_float(mut p: Properties, name: str, description: str, default: f64, min: f64, max: f64) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Float, default_float: default, min_float: min, max_float: max, step_float: 0.01 })
+}
+
+pub fn Properties.add_float_slider(mut p: Properties, name: str, description: str, default: f64, min: f64, max: f64, step: f64) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Float, default_float: default, min_float: min, max_float: max, step_float: step })
+}
+
+pub fn Properties.add_text(mut p: Properties, name: str, description: str, default: str, multiline: bool) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Text, default_string: default.clone(), multiline })
+}
+
+pub fn Properties.add_color(mut p: Properties, name: str, description: str, default: u32) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Color, default_int: default.to_i64() })
+}
+
+pub fn Properties.add_font(mut p: Properties, name: str, description: str, default: str) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Font, default_string: default.clone() })
+}
+
+pub fn Properties.add_path(mut p: Properties, name: str, description: str, filter: str, default: str) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Path, default_string: default.clone(), filter: filter.clone() })
+}
+
+pub fn Properties.add_button(mut p: Properties, name: str, description: str) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .Button })
+}
+
+pub fn Properties.add_list(mut p: Properties, name: str, description: str, list_type: ListType, default: str) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .List, list_type, default_string: default.clone() })
+}
+
+pub fn Properties.add_editable_list(mut p: Properties, name: str, description: str, default: str) {
+    p.push_prop(Property { name: name.clone(), description: description.clone(), kind: .EditableList, default_string: default.clone() })
+}
+
+/// Append a list item to an existing list property.
+pub fn Properties.add_item(mut p: Properties, prop_name: str, value: str, display_name: str) {
+    match find_prop(p, prop_name) {
+        .Some(i) => p.items[i].items.push(PropertyItem { value: value.clone(), name: display_name.clone() }),
+        .None => {},
+    }
+}
+
+pub fn Properties.set_visible(mut p: Properties, name: str, visible: bool) {
+    match find_prop(p, name) {
+        .Some(i) => { p.items[i].visible = visible },
+        .None => {},
+    }
+}
+
+pub fn Properties.set_enabled(mut p: Properties, name: str, enabled: bool) {
+    match find_prop(p, name) {
+        .Some(i) => { p.items[i].enabled = enabled },
+        .None => {},
+    }
+}
+
+pub fn Properties.set_item_hidden(mut p: Properties, prop_name: str, value: str, hidden: bool) {
+    match find_prop(p, prop_name) {
+        .Some(i) => {
+            for j in 0..p.items[i].items.len() {
+                if p.items[i].items[j].value == value { p.items[i].items[j].hidden = hidden }
+            }
+        },
+        .None => {},
+    }
+}
+
+/// Collect the default value of every property into a Data bag.
+pub fn Properties.defaults(p: Properties) -> Data {
+    let d = Data.new()
+    for prop in p.items {
+        match prop.kind {
+            .Bool => d.set_bool(prop.name, prop.default_bool),
+            .Int | .Color => d.set_int(prop.name, prop.default_int),
+            .Float => d.set_double(prop.name, prop.default_float),
+            .Text | .Font | .Path | .List | .EditableList => d.set_string(prop.name, prop.default_string),
+            .Button => {},
+        }
+    }
+    d
+}
+
+pub fn Properties.to_json(p: Properties) -> str {
+    let d = Data.new()
+    let arr = Vec.new<DataValue>()
+    for prop in p.items {
+        let item = Data.new()
+        item.set_string("name", prop.name)
+        item.set_string("description", prop.description)
+        item.set_string("type", property_type_name(prop.kind))
+        match prop.kind {
+            .Bool => item.set_bool("default", prop.default_bool),
+            .Int | .Color => {
+                item.set_int("default", prop.default_int)
+                item.set_int("min", prop.min_int)
+                item.set_int("max", prop.max_int)
+            },
+            .Float => {
+                item.set_double("default", prop.default_float)
+                item.set_double("min", prop.min_float)
+                item.set_double("max", prop.max_float)
+            },
+            .Text | .Font | .Path | .List | .EditableList => item.set_string("default", prop.default_string),
+            .Button => {},
+        }
+        if prop.kind == .List || prop.kind == .EditableList {
+            let options = Vec.new<DataValue>()
+            for opt in prop.items {
+                let o = Data.new()
+                o.set_string("value", opt.value)
+                o.set_string("name", opt.name)
+                options.push(.Object(o))
+            }
+            item.set_array("items", options)
+        }
+        arr.push(.Object(item))
+    }
+    d.set_array("properties", arr)
+    d.to_json()
+}
+
+pub fn property_type_name(k: PropertyType) -> str {
+    match k {
+        .Bool => "bool",
+        .Int => "int",
+        .Float => "float",
+        .Text => "text",
+        .List => "list",
+        .Color => "color",
+        .Font => "font",
+        .Path => "path",
+        .Button => "button",
+        .EditableList => "editable_list",
+    }
+}
+
+pub fn property_type_from_name(name: str) -> PropertyType {
+    match name {
+        "bool" => .Bool,
+        "int" => .Int,
+        "float" => .Float,
+        "text" => .Text,
+        "list" => .List,
+        "color" => .Color,
+        "font" => .Font,
+        "path" => .Path,
+        "button" => .Button,
+        "editable_list" => .EditableList,
+        _ => .Text,
+    }
+}
+
+test "properties build defaults and json" {
+    let p = Properties.new()
+    p.add_bool("enabled", "Enabled", true)
+    p.add_int_slider("width", "Width", 1920, 1, 8192, 1)
+    p.add_float_slider("volume", "Volume", 0.0, -100.0, 26.0, 0.1)
+    p.add_color("color", "Color", 0xFFFFFFFF)
+    p.add_list("key_color_type", "Key Color Type", .Dropdown, "green")
+    p.add_item("key_color_type", "green", "Green")
+    p.add_item("key_color_type", "blue", "Blue")
+    p.add_text("text", "Text", "Hello", false)
+    assert p.len() == 6
+    assert p.has("width")
+    let w = p.get_view("width") ?? Property { name: "", description: "", kind: .Int }
+    assert w.min_int == 1 && w.max_int == 8192
+    let list = p.get_view("key_color_type") ?? Property { name: "", description: "", kind: .List }
+    assert list.items.len() == 2 && list.items[1].value == "blue"
+    let d = p.defaults()
+    assert d.get_bool("enabled")
+    assert d.get_int("width") == 1920
+    assert d.get_double("volume") == 0.0
+    assert d.get_string("text") == "Hello"
+    assert d.get_string("key_color_type") == "green"
+    let json = p.to_json()
+    let parsed = Data.from_json(json)?
+    assert parsed.get_array("properties").len() == 6
+    p.set_visible("width", false)
+    p.set_item_hidden("key_color_type", "blue", true)
+    let l2 = p.get_view("key_color_type") ?? Property { name: "", description: "", kind: .List }
+    assert l2.items[1].hidden
+}
